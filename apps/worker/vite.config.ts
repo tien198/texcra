@@ -29,6 +29,7 @@ const config = defineConfig({
   ],
   server: {
     open: 'http://localhost:3000/admin/posts/1',
+    port: 3000,
   },
 })
 

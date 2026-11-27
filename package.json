@@ -30,8 +30,8 @@
     "shared:typecheck": "pnpm --filter shared run typecheck"
   },
   "devDependencies": {
-    "bun": "1.4.3",
     "@tanstack/eslint-config": "latest",
+    "bun": "1.4.3",
     "eslint": "^9.20.0",
     "prettier": "^3.8.1",
     "prettier-plugin-toml": "^3.0.2",
@@ -42,5 +42,8 @@
       "esbuild",
       "lightningcss"
     ]
+  },
+  "dependencies": {
+    "uuid": "^14.0.3"
   }
 }

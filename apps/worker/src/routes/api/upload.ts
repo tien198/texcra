@@ -20,7 +20,6 @@ export type {
   HandleImageUploadDependencies,
   IncomingUploadMetadata,
   UploadRouteBindings,
-  WorkflowInstanceStub,
 } from '#/modules/media/application/upload-image.types'
 
 export const Route = createFileRoute('/api/upload')({

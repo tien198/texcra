@@ -1,5 +1,5 @@
 import type { SidecarNodeState } from '#/modules/media/domain/ports/bin-packer.port'
-import { SHARED_SIDECAR_POOL_NAMES } from './coordinator-shard.types'
+import { SHARED_SIDECAR_POOL_NAMES } from './coordinator-shard.constants'
 import type {
   IdempotencyRow,
   LeaseTicket,
@@ -13,17 +13,22 @@ export class CoordinatorShardStorage {
     poolNames: readonly string[] = SHARED_SIDECAR_POOL_NAMES,
     now = Date.now(),
   ): void {
+    // DO SQLite does not support PRAGMA user_version; drop legacy table containing `status` so the minimized ephemeral lease schema can be created.
+    const existingColumns = this.sql
+      .exec<{ name: string }>("PRAGMA table_info('idempotency_records')")
+      .toArray()
+    if (existingColumns.some((col) => col.name === 'status')) {
+      this.sql.exec('DROP TABLE idempotency_records')
+    }
+
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS idempotency_records (
         idempotency_key TEXT PRIMARY KEY,
         semantic_hash TEXT NOT NULL,
         upload_id TEXT NOT NULL,
-        draft_id TEXT,
         metadata_json TEXT NOT NULL,
-        status TEXT NOT NULL,
-        ticket_json TEXT,
-        response_json TEXT,
-        expires_at INTEGER,
+        ticket_json TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_idempotency_semantic_hash
@@ -60,20 +65,6 @@ export class CoordinatorShardStorage {
       .at(0)
   }
 
-  public findCompletedBySemanticHash(
-    semanticHash: string,
-  ): IdempotencyRow | undefined {
-    return this.sql
-      .exec<IdempotencyRow>(
-        `SELECT * FROM idempotency_records
-         WHERE semantic_hash = ? AND status = 'COMPLETED'
-         ORDER BY updated_at DESC LIMIT 1`,
-        semanticHash,
-      )
-      .toArray()
-      .at(0)
-  }
-
   public findActiveLeaseBySemanticHash(
     semanticHash: string,
     now: number,
@@ -81,7 +72,7 @@ export class CoordinatorShardStorage {
     return this.sql
       .exec<IdempotencyRow>(
         `SELECT * FROM idempotency_records
-         WHERE semantic_hash = ? AND status = 'LEASED' AND expires_at IS NOT NULL AND expires_at > ?
+         WHERE semantic_hash = ? AND expires_at > ?
          LIMIT 1`,
         semanticHash,
         now,
@@ -93,8 +84,7 @@ export class CoordinatorShardStorage {
   public findExpiredLeases(now: number): IdempotencyRow[] {
     return this.sql
       .exec<IdempotencyRow>(
-        `SELECT * FROM idempotency_records
-         WHERE status = 'LEASED' AND expires_at IS NOT NULL AND expires_at <= ?`,
+        'SELECT * FROM idempotency_records WHERE expires_at <= ?',
         now,
       )
       .toArray()
@@ -103,84 +93,47 @@ export class CoordinatorShardStorage {
   public findMatchingLeaseRow(
     ticketId: string,
     attemptId: string,
-    uploadId?: string,
   ): IdempotencyRow | undefined {
     const rows = this.sql
       .exec<IdempotencyRow>('SELECT * FROM idempotency_records')
       .toArray()
     return rows.find((row) => {
-      if (row.ticket_json) {
-        try {
-          const parsed = JSON.parse(row.ticket_json) as LeaseTicket
-          if (parsed.ticketId === ticketId && parsed.attemptId === attemptId) {
-            return true
-          }
-        } catch {
-          // Ignore malformed JSON
-        }
+      if (!row.ticket_json) {
+        return false
       }
-      return uploadId !== undefined && row.upload_id === uploadId
+      try {
+        const parsed = JSON.parse(row.ticket_json) as LeaseTicket
+        return parsed.ticketId === ticketId && parsed.attemptId === attemptId
+      } catch {
+        // Ignore malformed JSON
+        return false
+      }
     })
-  }
-
-  public upsertCompletedRecord(params: {
-    idempotencyKey: string
-    semanticHash: string
-    uploadId: string
-    draftId?: string
-    metadataJson: string
-    responseJson: string
-    now: number
-  }): void {
-    this.sql.exec(
-      `INSERT INTO idempotency_records (
-        idempotency_key, semantic_hash, upload_id, draft_id, metadata_json,
-        status, ticket_json, response_json, expires_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, 'COMPLETED', NULL, ?, NULL, ?)
-      ON CONFLICT(idempotency_key) DO UPDATE SET
-        status = 'COMPLETED',
-        ticket_json = NULL,
-        response_json = excluded.response_json,
-        expires_at = NULL,
-        updated_at = excluded.updated_at`,
-      params.idempotencyKey,
-      params.semanticHash,
-      params.uploadId,
-      params.draftId ?? null,
-      params.metadataJson,
-      params.responseJson,
-      params.now,
-    )
   }
 
   public upsertLeasedRecord(params: {
     idempotencyKey: string
     semanticHash: string
     uploadId: string
-    draftId?: string
     metadataJson: string
     ticket: LeaseTicket
     now: number
   }): void {
     this.sql.exec(
       `INSERT INTO idempotency_records (
-        idempotency_key, semantic_hash, upload_id, draft_id, metadata_json,
-        status, ticket_json, response_json, expires_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, 'LEASED', ?, NULL, ?, ?)
+        idempotency_key, semantic_hash, upload_id, metadata_json,
+        ticket_json, expires_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(idempotency_key) DO UPDATE SET
         semantic_hash = excluded.semantic_hash,
         upload_id = excluded.upload_id,
-        draft_id = excluded.draft_id,
         metadata_json = excluded.metadata_json,
-        status = 'LEASED',
         ticket_json = excluded.ticket_json,
-        response_json = NULL,
         expires_at = excluded.expires_at,
         updated_at = excluded.updated_at`,
       params.idempotencyKey,
       params.semanticHash,
       params.uploadId,
-      params.draftId ?? null,
       params.metadataJson,
       JSON.stringify(params.ticket),
       params.ticket.expiresAt,
@@ -188,34 +141,9 @@ export class CoordinatorShardStorage {
     )
   }
 
-  public markCompleted(
-    idempotencyKey: string,
-    responseJson: string,
-    now: number,
-  ): void {
+  public deleteByKey(idempotencyKey: string): void {
     this.sql.exec(
-      `UPDATE idempotency_records
-       SET status = 'COMPLETED',
-           response_json = ?,
-           ticket_json = NULL,
-           expires_at = NULL,
-           updated_at = ?
-       WHERE idempotency_key = ?`,
-      responseJson,
-      now,
-      idempotencyKey,
-    )
-  }
-
-  public markFailed(idempotencyKey: string, now: number): void {
-    this.sql.exec(
-      `UPDATE idempotency_records
-       SET status = 'FAILED',
-           ticket_json = NULL,
-           expires_at = NULL,
-           updated_at = ?
-       WHERE idempotency_key = ?`,
-      now,
+      'DELETE FROM idempotency_records WHERE idempotency_key = ?',
       idempotencyKey,
     )
   }
@@ -277,9 +205,7 @@ export class CoordinatorShardStorage {
   public getNextExpiryTimestamp(): number | null {
     const nextRow = this.sql
       .exec<{ next_expiry: number | null }>(
-        `SELECT MIN(expires_at) AS next_expiry
-         FROM idempotency_records
-         WHERE status = 'LEASED' AND expires_at IS NOT NULL`,
+        'SELECT MIN(expires_at) AS next_expiry FROM idempotency_records',
       )
       .toArray()
       .at(0)

@@ -1,3 +1,4 @@
+import { v5 as uuidv5 } from 'uuid'
 import {
   createObjectKeyPlan,
   ImageProcessingError,
@@ -9,13 +10,27 @@ import type {
 } from 'shared/image-processing'
 import type { IMediaRepository } from '#/modules/media/domain/ports/media-repository.port'
 import type { CoordinatorShardStorage } from './coordinator-shard.storage'
-import { LEASE_TTL_MS } from './coordinator-shard.types'
+import { LEASE_TTL_MS } from './coordinator-shard.constants'
 import type {
   AcquireLeaseInput,
   AcquireLeaseResult,
   CoordinatorLeaseDeps,
   LeaseTicket,
 } from './coordinator-shard.types'
+
+export const UPLOAD_ID_UUID_NAMESPACE = '6ba7b811-9dad-11d1-80b4-00c04fd430c8'
+
+export function deriveUploadId(semanticHash: string): string {
+  const normalized = semanticHash.trim().toLowerCase()
+  // check valid SHA-256 hex digest (64 characters, lowercase)
+  if (!/^[0-9a-f]{64}$/.test(normalized)) {
+    throw new ImageProcessingError(
+      'INVALID_INPUT',
+      'semanticHash must be a 64-character lowercase SHA-256 hex digest.',
+    )
+  }
+  return uuidv5(normalized, UPLOAD_ID_UUID_NAMESPACE)
+}
 
 export function sameDomainMetadata(
   leftJson: string,
@@ -38,7 +53,12 @@ export function sameDomainMetadata(
   }
 }
 
-export function reconcileExpiredLeases(
+/**
+ * TTL sweeper (not a reconciler): deletes leases past expires_at and frees their pool slot.
+ * Safe because LEASE_TTL_MS >= the longest possible attempt (sidecar + saga incl. retries),
+ * so an expired lease can no longer have a running attempt.
+ */
+export function expireLeases(
   storage: CoordinatorShardStorage,
   now: number,
 ): void {
@@ -48,7 +68,7 @@ export function reconcileExpiredLeases(
     const ticket = row.ticket_json
       ? (JSON.parse(row.ticket_json) as LeaseTicket)
       : null
-    storage.markFailed(row.idempotency_key, now)
+    storage.deleteByKey(row.idempotency_key)
     if (ticket) {
       storage.resetPoolNodeLoad(ticket.sidecarName, now)
     }
@@ -76,9 +96,7 @@ export async function acquireCoordinatorLease(
   input: AcquireLeaseInput,
 ): Promise<AcquireLeaseResult> {
   const now = Date.now()
-  reconcileExpiredLeases(deps.storage, now)
-
-  let assignedUploadId: string | undefined
+  expireLeases(deps.storage, now)
 
   const byKey = deps.storage.findByKey(input.idempotencyKey)
 
@@ -92,60 +110,25 @@ export async function acquireCoordinatorLease(
         'The idempotency key was already used with different upload parameters.',
       )
     }
-    if (byKey.status === 'COMPLETED' && byKey.response_json) {
-      return {
-        status: 'COMPLETED',
-        response: JSON.parse(byKey.response_json) as UploadImageResponse,
-      }
-    }
-    if (
-      byKey.status === 'LEASED' &&
-      byKey.expires_at !== null &&
-      byKey.expires_at > now
-    ) {
-      throw new ImageProcessingError(
-        'PROCESSOR_BUSY',
-        'An identical upload is currently in progress. Retry shortly.',
-      )
-    }
-    assignedUploadId = byKey.upload_id
-  } else {
-    const byHashCompleted = deps.storage.findCompletedBySemanticHash(
-      input.semanticHash,
+    throw new ImageProcessingError(
+      'PROCESSOR_BUSY',
+      'An identical upload is currently in progress. Retry shortly.',
     )
-
-    if (byHashCompleted?.response_json) {
-      const response = JSON.parse(
-        byHashCompleted.response_json,
-      ) as UploadImageResponse
-      deps.storage.upsertCompletedRecord({
-        idempotencyKey: input.idempotencyKey,
-        semanticHash: input.semanticHash,
-        uploadId: byHashCompleted.upload_id,
-        draftId: input.draftId,
-        metadataJson: JSON.stringify(input.metadata),
-        responseJson: byHashCompleted.response_json,
-        now,
-      })
-      return { status: 'COMPLETED', response }
-    }
-
-    const byHashLeased = deps.storage.findActiveLeaseBySemanticHash(
-      input.semanticHash,
-      now,
-    )
-
-    if (byHashLeased) {
-      throw new ImageProcessingError(
-        'PROCESSOR_BUSY',
-        'An identical upload is currently in progress. Retry shortly.',
-      )
-    }
-
-    assignedUploadId = input.uploadId ?? crypto.randomUUID()
   }
 
-  const uploadId = assignedUploadId
+  const byHashLeased = deps.storage.findActiveLeaseBySemanticHash(
+    input.semanticHash,
+    now,
+  )
+
+  if (byHashLeased) {
+    throw new ImageProcessingError(
+      'PROCESSOR_BUSY',
+      'An identical upload is currently in progress. Retry shortly.',
+    )
+  }
+
+  const uploadId = input.uploadId ?? deriveUploadId(input.semanticHash)
   const processMetadata: ProcessImageMetadata = {
     ...input.metadata,
     uploadId,
@@ -158,15 +141,6 @@ export async function acquireCoordinatorLease(
     uploadId,
   )
   if (committed) {
-    deps.storage.upsertCompletedRecord({
-      idempotencyKey: input.idempotencyKey,
-      semanticHash: input.semanticHash,
-      uploadId,
-      draftId: input.draftId,
-      metadataJson: JSON.stringify(input.metadata),
-      responseJson: JSON.stringify(committed),
-      now,
-    })
     return { status: 'COMPLETED', response: committed }
   }
 
@@ -202,7 +176,6 @@ export async function acquireCoordinatorLease(
         idempotencyKey: input.idempotencyKey,
         semanticHash: input.semanticHash,
         uploadId,
-        draftId: input.draftId,
         metadataJson: JSON.stringify(input.metadata),
         ticket,
         now: updatedAt,
@@ -222,24 +195,16 @@ export async function completeCoordinatorLease(
   deps: CoordinatorLeaseDeps,
   ticketId: string,
   attemptId: string,
-  response: UploadImageResponse,
+  _response: UploadImageResponse,
   sidecarWarm = true,
 ): Promise<void> {
   const now = Date.now()
-  const row = deps.storage.findMatchingLeaseRow(
-    ticketId,
-    attemptId,
-    response.uploadId,
-  )
+  const row = deps.storage.findMatchingLeaseRow(ticketId, attemptId)
   if (row) {
     const ticket = row.ticket_json
       ? (JSON.parse(row.ticket_json) as LeaseTicket)
       : null
-    deps.storage.markCompleted(
-      row.idempotency_key,
-      JSON.stringify(response),
-      now,
-    )
+    deps.storage.deleteByKey(row.idempotency_key)
     if (ticket) {
       deps.storage.resetPoolNodeLoad(ticket.sidecarName, now, sidecarWarm)
     }
@@ -266,11 +231,11 @@ export async function failCoordinatorLease(
   }
   const now = Date.now()
   const row = deps.storage.findMatchingLeaseRow(ticketId, attemptId)
-  if (row && row.status === 'LEASED') {
+  if (row) {
     const ticket = row.ticket_json
       ? (JSON.parse(row.ticket_json) as LeaseTicket)
       : null
-    deps.storage.markFailed(row.idempotency_key, now)
+    deps.storage.deleteByKey(row.idempotency_key)
     if (ticket) {
       deps.storage.resetPoolNodeLoad(ticket.sidecarName, now, sidecarWarm)
     }

@@ -1,4 +1,3 @@
-import { IMAGE_PROCESSING_LIMITS } from 'shared/image-processing'
 import type {
   ProcessImageMetadata,
   UploadImageResponse,
@@ -7,19 +6,6 @@ import type {
 import type { IBinPacker } from '#/modules/media/domain/ports/bin-packer.port'
 import type { IMediaRepository } from '#/modules/media/domain/ports/media-repository.port'
 import type { CoordinatorShardStorage } from './coordinator-shard.storage'
-
-export const SHARED_SIDECAR_POOL_NAMES = [
-  'container-sidecar-0',
-  'container-sidecar-1',
-  'container-sidecar-2',
-  'container-sidecar-3',
-  'container-sidecar-4',
-] as const
-
-export const LEASE_TTL_MS =
-  IMAGE_PROCESSING_LIMITS.startupMs +
-  IMAGE_PROCESSING_LIMITS.processingMs +
-  15_000
 
 export interface LeaseTicket {
   readonly ticketId: string
@@ -54,12 +40,9 @@ export interface IdempotencyRow extends Record<string, SqlStorageValue> {
   idempotency_key: string
   semantic_hash: string
   upload_id: string
-  draft_id: string | null
   metadata_json: string
-  status: 'LEASED' | 'COMPLETED' | 'FAILED'
-  ticket_json: string | null
-  response_json: string | null
-  expires_at: number | null
+  ticket_json: string
+  expires_at: number
   updated_at: number
 }
 

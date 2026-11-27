@@ -9,11 +9,11 @@ import {
 import {
   acquireCoordinatorLease,
   completeCoordinatorLease,
+  expireLeases,
   failCoordinatorLease,
-  reconcileExpiredLeases,
 } from './coordinator-shard.functions'
 import { CoordinatorShardStorage } from './coordinator-shard.storage'
-import { SHARED_SIDECAR_POOL_NAMES } from './coordinator-shard.types'
+import { SHARED_SIDECAR_POOL_NAMES } from './coordinator-shard.constants'
 import type {
   AcquireLeaseInput,
   AcquireLeaseResult,
@@ -21,15 +21,22 @@ import type {
 } from './coordinator-shard.types'
 
 export {
-  LEASE_TTL_MS,
-  SHARED_SIDECAR_POOL_NAMES,
   type AcquireLeaseInput,
   type AcquireLeaseResult,
   type IdempotencyRow,
   type LeaseTicket,
   type SidecarPoolRow,
 } from './coordinator-shard.types'
-export { sameDomainMetadata } from './coordinator-shard.functions'
+export {
+  LEASE_TTL_MS,
+  SHARED_SIDECAR_POOL_NAMES,
+} from './coordinator-shard.constants'
+export {
+  deriveUploadId,
+  expireLeases,
+  sameDomainMetadata,
+  UPLOAD_ID_UUID_NAMESPACE,
+} from './coordinator-shard.functions'
 export { CoordinatorShardStorage } from './coordinator-shard.storage'
 
 export class CoordinatorShardDO extends DurableObject<Env> {
@@ -87,7 +94,7 @@ export class CoordinatorShardDO extends DurableObject<Env> {
   }
 
   override async alarm(): Promise<void> {
-    reconcileExpiredLeases(this.storage, Date.now())
+    expireLeases(this.storage, Date.now())
     await this.scheduleNextExpiryAlarm()
   }
 

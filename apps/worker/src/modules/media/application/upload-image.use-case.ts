@@ -30,7 +30,6 @@ import {
 import type {
   HandleImageUploadDependencies,
   UploadRouteBindings,
-  WorkflowInstanceStub,
 } from './upload-image.types'
 
 const defaultCanonicalizer = new Rfc8785Canonicalizer()
@@ -40,7 +39,7 @@ const defaultShardRouter: IShardRouter = new SemanticShardRouterAdapter(
 )
 
 async function awaitWorkflowCompletion(
-  instance: WorkflowInstanceStub,
+  instance: WorkflowInstance,
   signal: AbortSignal,
   pollIntervalMs = 25,
 ): Promise<UploadImageResponse> {

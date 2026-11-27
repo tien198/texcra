@@ -1,5 +1,8 @@
 import { tmpdir } from 'node:os'
-import { IMAGE_METADATA_HEADER } from 'shared/image-processing'
+import {
+  IMAGE_METADATA_HEADER,
+  IMAGE_PROCESSING_LIMITS,
+} from 'shared/image-processing'
 import type { UploadErrorCode } from 'shared/image-processing'
 
 export const APP_CONFIG = {
@@ -7,7 +10,7 @@ export const APP_CONFIG = {
     hostname: '0.0.0.0',
     port: 3001,
     // Same 20 MiB limit as processor.maxInputBytes; keep the two in sync.
-    maxRequestBodySize: 20 * 1024 * 1024,
+    maxRequestBodySize: IMAGE_PROCESSING_LIMITS.maxInputBytes,
     idleTimeout: 130,
     requestTimeoutSeconds: 130,
     // Same 120 s deadline as processor.processingMs; keep the two in sync.
@@ -27,12 +30,12 @@ export const APP_CONFIG = {
       // Same 40 megapixel limit as processor.maxInputPixels. Sharp enforces this
       // one, while the error message quotes processor.maxInputPixels; keep in sync
       // (guarded by tests/processor-units.test.ts).
-      limitInputPixels: 40_000_000,
+      limitInputPixels: IMAGE_PROCESSING_LIMITS.maxInputPixels,
       sequentialRead: true,
     },
     internalOptions: {
       failOn: 'warning' as const,
-      limitInputPixels: 80_000_000,
+      limitInputPixels: IMAGE_PROCESSING_LIMITS.maxInputPixels,
       sequentialRead: true,
     },
     tiffOptions: {
@@ -47,11 +50,11 @@ export const APP_CONFIG = {
     temporaryPrefix: 'texcra-image-',
     defaultFocalPoint: { x: 50, y: 50 },
     // Quoted in the "Image exceeds the 20 MiB input limit" error message.
-    maxInputBytes: 20 * 1024 * 1024,
+    maxInputBytes: IMAGE_PROCESSING_LIMITS.maxInputBytes,
     // Quoted in the "Image exceeds the 40 megapixel limit" error message.
-    maxInputPixels: 40_000_000,
+    maxInputPixels: IMAGE_PROCESSING_LIMITS.maxInputPixels,
     // Enforced without a number in the message; same 40 MB as storage.maxOutputBytes.
-    maxOutputBytes: 40_000_000,
+    maxOutputBytes: IMAGE_PROCESSING_LIMITS.maxOutputBytes,
     // Quoted in the "Image processing exceeded 120 seconds" error message.
     processingMs: 120_000,
   },
@@ -59,7 +62,7 @@ export const APP_CONFIG = {
     bridgeOrigin: 'http://r2.internal',
     cacheControl: 'public, max-age=31536000, immutable',
     // Same 40 MB as processor.maxOutputBytes; keep the two in sync.
-    maxOutputBytes: 40_000_000,
+    maxOutputBytes: IMAGE_PROCESSING_LIMITS.maxOutputBytes,
     r2KeyPattern:
       /^media\/[a-f0-9-]+\/[a-f0-9-]+-(?:original|thumbnail|square|small|medium|large|xlarge|og)\.(?:jpg|png|webp|avif)$/,
   },

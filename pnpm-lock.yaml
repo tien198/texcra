@@ -7,6 +7,10 @@ settings:
 importers:
 
   .:
+    dependencies:
+      uuid:
+        specifier: ^14.0.3
+        version: 14.0.3
     devDependencies:
       '@tanstack/eslint-config':
         specifier: latest
@@ -195,6 +199,9 @@ importers:
       tw-animate-css:
         specifier: ^1.4.0
         version: 1.4.0
+      uuid:
+        specifier: ^14.0.3
+        version: 14.0.3
     devDependencies:
       '@dbml/cli':
         specifier: ^10.2.0

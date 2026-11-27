@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import { test } from 'node:test'
+import { getTableColumns } from 'drizzle-orm'
+import { media } from 'shared'
 import {
   createObjectKeyPlan,
   decodeImageMetadata,
   DEFAULT_VARIANTS,
   encodeImageMetadata,
+  IMAGE_PROCESSING_LIMITS,
   ImageProcessingError,
   VARIANT_IDS,
 } from 'shared/image-processing'
@@ -15,7 +18,9 @@ import type {
 } from 'shared/image-processing'
 import type {
   AcquireLeaseInput,
+  IdempotencyRow,
   LeaseTicket,
+  SidecarPoolRow,
 } from '../src/cloudflare/durable-objects/coordinator-shard.do'
 import {
   createUploadAuthMiddleware,
@@ -32,6 +37,12 @@ import {
   ImageHttpResponder,
 } from '../src/modules/media/http'
 import { MediaRecordMapper } from '../src/modules/media/infrastructure'
+import {
+  SAGA_STEP_POLICY,
+  SAGA_WORST_CASE_MS,
+  STEP_TIMEOUT_MS,
+  stepWorstCaseMs,
+} from '../src/cloudflare/workflows/image-upload.policy'
 import type { WorkflowStepRunner } from '../src/cloudflare/workflows/image-upload.workflow'
 
 registerHooks({
@@ -48,7 +59,7 @@ registerHooks({
 
 const { executeSagaSteps } =
   await import('../src/cloudflare/workflows/image-upload.workflow')
-const { CoordinatorShardDO } =
+const { CoordinatorShardDO, deriveUploadId, LEASE_TTL_MS } =
   await import('../src/cloudflare/durable-objects/coordinator-shard.do')
 const { ContainerSidecarDO } =
   await import('../src/cloudflare/durable-objects/container-sidecar.do')
@@ -563,13 +574,45 @@ test('ContainerSidecarDO enforces slot reservation and R2 write-lease fencing', 
   assert.equal(kv.has('active'), false)
 })
 
-function createMockCoordinatorStorage() {
-  const idempotencyMap = new Map<string, Record<string, unknown>>()
-  const poolMap = new Map<string, Record<string, unknown>>()
+function createMockCoordinatorStorage(
+  options: {
+    d1Rows?: Map<string, Record<string, unknown>>
+    legacyColumns?: string[]
+  } = {},
+) {
+  const idempotencyMap = new Map<string, IdempotencyRow>()
+  const poolMap = new Map<string, SidecarPoolRow>()
+  const executedSql: string[] = []
+  let tableColumns = options.legacyColumns ? [...options.legacyColumns] : []
 
   const sql = {
     exec: (query: string, ...params: unknown[]) => {
       const normalized = query.trim()
+      executedSql.push(normalized)
+      if (normalized === "PRAGMA table_info('idempotency_records')") {
+        return { toArray: () => tableColumns.map((name) => ({ name })) }
+      }
+      if (normalized === 'DROP TABLE idempotency_records') {
+        idempotencyMap.clear()
+        tableColumns = []
+        return { toArray: () => [] }
+      }
+      if (
+        normalized.includes('CREATE TABLE IF NOT EXISTS idempotency_records')
+      ) {
+        if (tableColumns.length === 0) {
+          tableColumns = [
+            'idempotency_key',
+            'semantic_hash',
+            'upload_id',
+            'metadata_json',
+            'ticket_json',
+            'expires_at',
+            'updated_at',
+          ]
+        }
+        return { toArray: () => [] }
+      }
       if (
         normalized.startsWith('INSERT INTO sidecar_pool') &&
         params.length === 2
@@ -581,7 +624,7 @@ function createMockCoordinatorStorage() {
             active_load: 0,
             max_capacity: 1,
             is_warm: nodeId === 'container-sidecar-2' ? 1 : 0,
-            updated_at: params[1],
+            updated_at: Number(params[1]),
           })
         }
         return { toArray: () => [] }
@@ -594,22 +637,24 @@ function createMockCoordinatorStorage() {
           const nodeId = String(params[3])
           const existing = poolMap.get(nodeId)
           if (existing) {
-            poolMap.set(nodeId, {
-              ...existing,
-              active_load: params[0],
-              is_warm: params[1],
-              updated_at: params[2],
-            })
+            existing.active_load = Number(params[0])
+            existing.is_warm = Number(params[1])
+            existing.updated_at = Number(params[2])
           }
         } else if (params.length === 3) {
           const nodeId = String(params[2])
           const existing = poolMap.get(nodeId)
           if (existing) {
-            poolMap.set(nodeId, {
-              ...existing,
-              active_load: params[0],
-              updated_at: params[1],
-            })
+            existing.active_load = 0
+            existing.is_warm = Number(params[0])
+            existing.updated_at = Number(params[1])
+          }
+        } else if (params.length === 2) {
+          const nodeId = String(params[1])
+          const existing = poolMap.get(nodeId)
+          if (existing) {
+            existing.active_load = 0
+            existing.updated_at = Number(params[0])
           }
         }
         return { toArray: () => [] }
@@ -626,38 +671,16 @@ function createMockCoordinatorStorage() {
         normalized.includes('FROM idempotency_records WHERE semantic_hash = ?')
       ) {
         const hash = params[0]
+        const nowParam = Number(params[1])
         const rows = Array.from(idempotencyMap.values()).filter(
-          (r) => r.semantic_hash === hash,
+          (r) => r.semantic_hash === hash && Number(r.expires_at) > nowParam,
         )
-        if (normalized.includes("status = 'COMPLETED'")) {
-          const completed = rows
-            .filter((r) => r.status === 'COMPLETED')
-            .sort((a, b) => Number(b.updated_at) - Number(a.updated_at))
-          return { toArray: () => completed.slice(0, 1) }
-        }
-        if (normalized.includes("status = 'LEASED'")) {
-          const nowParam = Number(params[1])
-          const leased = rows.filter(
-            (r) =>
-              r.status === 'LEASED' &&
-              r.expires_at !== null &&
-              Number(r.expires_at) > nowParam,
-          )
-          return { toArray: () => leased.slice(0, 1) }
-        }
         return { toArray: () => rows.slice(0, 1) }
       }
-      if (
-        normalized.includes(
-          "WHERE status = 'LEASED' AND expires_at IS NOT NULL AND expires_at <=",
-        )
-      ) {
+      if (normalized.includes('FROM idempotency_records WHERE expires_at <=')) {
         const nowParam = Number(params[0])
         const expired = Array.from(idempotencyMap.values()).filter(
-          (r) =>
-            r.status === 'LEASED' &&
-            r.expires_at !== null &&
-            Number(r.expires_at) <= nowParam,
+          (r) => Number(r.expires_at) <= nowParam,
         )
         return { toArray: () => expired }
       }
@@ -666,42 +689,20 @@ function createMockCoordinatorStorage() {
       }
       if (normalized.startsWith('INSERT INTO idempotency_records')) {
         const key = String(params[0])
-        const isCompleted = normalized.includes("'COMPLETED'")
         idempotencyMap.set(key, {
           idempotency_key: key,
-          semantic_hash: params[1],
-          upload_id: params[2],
-          draft_id: params[3],
-          metadata_json: params[4],
-          status: isCompleted ? 'COMPLETED' : 'LEASED',
-          ticket_json: isCompleted ? null : params[5],
-          response_json: isCompleted ? params[5] : null,
-          expires_at: isCompleted ? null : params[6],
-          updated_at: isCompleted ? params[6] : params[7],
+          semantic_hash: String(params[1]),
+          upload_id: String(params[2]),
+          metadata_json: String(params[3]),
+          ticket_json: String(params[4]),
+          expires_at: Number(params[5]),
+          updated_at: Number(params[6]),
         })
         return { toArray: () => [] }
       }
-      if (normalized.startsWith('UPDATE idempotency_records')) {
-        if (normalized.includes("status = 'FAILED'")) {
-          const key = String(params[1])
-          const row = idempotencyMap.get(key)
-          if (row) {
-            row.status = 'FAILED'
-            row.ticket_json = null
-            row.expires_at = null
-            row.updated_at = params[0]
-          }
-        } else if (normalized.includes("status = 'COMPLETED'")) {
-          const key = String(params[2])
-          const row = idempotencyMap.get(key)
-          if (row) {
-            row.status = 'COMPLETED'
-            row.response_json = params[0]
-            row.ticket_json = null
-            row.expires_at = null
-            row.updated_at = params[1]
-          }
-        }
+      if (normalized.startsWith('DELETE FROM idempotency_records')) {
+        const key = String(params[0])
+        idempotencyMap.delete(key)
         return { toArray: () => [] }
       }
       if (normalized.startsWith('SELECT MIN(expires_at)')) {
@@ -722,11 +723,30 @@ function createMockCoordinatorStorage() {
   const env: Env = {
     MEDIA_PUBLIC_BASE_URL: publicBase,
     DB: {
-      prepare: () => ({
-        bind: () => ({
-          raw: async () => [],
-        }),
-      }),
+      prepare: () => {
+        let boundParams: unknown[] = []
+        return {
+          bind: (...params: unknown[]) => {
+            boundParams = params
+            return {
+              raw: async () => {
+                if (!options.d1Rows) return []
+                const filenameParam = boundParams[0] as string | undefined
+                const row = filenameParam
+                  ? options.d1Rows.get(filenameParam)
+                  : undefined
+                if (!row) return []
+                return [
+                  Object.keys(getTableColumns(media)).map((key) => {
+                    const value = row[key]
+                    return value instanceof Date ? value.getTime() : value
+                  }),
+                ]
+              },
+            }
+          },
+        }
+      },
     } as unknown as D1Database,
     CONTAINER_SIDECAR: {
       getByName: () => ({
@@ -739,7 +759,7 @@ function createMockCoordinatorStorage() {
     },
   } as unknown as Env
 
-  return { idempotencyMap, poolMap, ctx, env }
+  return { idempotencyMap, poolMap, executedSql, ctx, env }
 }
 
 test('CoordinatorShardDO prevents conflicting idempotency keys and allocates from the shared 5-sidecar pool', async () => {
@@ -790,6 +810,7 @@ test('CoordinatorShardDO generates server uploadId when client metadata omits up
   })
 
   assert.equal(leaseOutcome.status, 'LEASED')
+  assert.equal(leaseOutcome.ticket.uploadId, deriveUploadId('e'.repeat(64)))
   assert.match(leaseOutcome.ticket.uploadId, /^[0-9a-f-]{36}$/)
   assert.equal(leaseOutcome.metadata.uploadId, leaseOutcome.ticket.uploadId)
   assert.ok(
@@ -799,37 +820,37 @@ test('CoordinatorShardDO generates server uploadId when client metadata omits up
   )
 })
 
-test('CoordinatorShardDO returns COMPLETED on semantic deduplication hit and records new idempotency key', async () => {
-  const { idempotencyMap, ctx, env } = createMockCoordinatorStorage()
-  const shard = new CoordinatorShardDO(ctx, env)
-  const canonicalUploadId = 'c1111111-1111-4111-8111-111111111111'
-  const cachedResponse = new MediaRecordMapper(publicBase).toUploadResponse(
-    createSampleProcessResult(canonicalUploadId),
-    99,
+test('CoordinatorShardDO returns COMPLETED on semantic deduplication hit when committed in D1', async () => {
+  const semanticHash = 'f'.repeat(64)
+  const canonicalUploadId = deriveUploadId(semanticHash)
+  const expectedOriginalFilename = createObjectKeyPlan(
+    canonicalUploadId,
+    'image/png',
   )
+    .original.split('/')
+    .at(-1)!
 
-  // Seed an existing completed record
-  idempotencyMap.set('first-key', {
-    idempotency_key: 'first-key',
-    semantic_hash: 'f'.repeat(64),
-    upload_id: canonicalUploadId,
-    draft_id: null,
-    metadata_json: JSON.stringify({
-      filename: 'photo.png',
-      mimeType: 'image/png',
-      filesize: 4,
-    }),
-    status: 'COMPLETED',
-    ticket_json: null,
-    response_json: JSON.stringify(cachedResponse),
-    expires_at: null,
-    updated_at: Date.now() - 1000,
-  })
+  const mapper = new MediaRecordMapper(publicBase)
+  const sampleResult = createSampleProcessResult(canonicalUploadId)
+  const cachedResponse = mapper.toUploadResponse(sampleResult, 99)
+  const d1Row = {
+    ...mapper.toInsertValues(sampleResult),
+    id: 99,
+    alt: null,
+    caption: null,
+    folderId: null,
+    createdAt: new Date(0),
+    updatedAt: new Date(0),
+  }
+  const d1Rows = new Map([[expectedOriginalFilename, d1Row]])
+
+  const { idempotencyMap, ctx, env } = createMockCoordinatorStorage({ d1Rows })
+  const shard = new CoordinatorShardDO(ctx, env)
 
   // Second upload with a DIFFERENT idempotencyKey but identical semantic hash
   const dedupOutcome = await shard.acquireLease({
     idempotencyKey: 'second-key',
-    semanticHash: 'f'.repeat(64),
+    semanticHash,
     shardName: 'coordinator-shard-0',
     metadata: {
       filename: 'photo.png',
@@ -840,15 +861,11 @@ test('CoordinatorShardDO returns COMPLETED on semantic deduplication hit and rec
 
   assert.equal(dedupOutcome.status, 'COMPLETED')
   assert.deepEqual(dedupOutcome.response, cachedResponse)
-
-  // Verify the new idempotencyKey was recorded as COMPLETED with the canonical upload_id
-  const recorded = idempotencyMap.get('second-key')
-  assert.ok(recorded)
-  assert.equal(recorded.status, 'COMPLETED')
-  assert.equal(recorded.upload_id, canonicalUploadId)
+  // Ephemeral lease: completed records are not retained in DO SQLite
+  assert.equal(idempotencyMap.size, 0)
 })
 
-test('CoordinatorShardDO failLease transitions status to FAILED and retry reuses original upload_id', async () => {
+test('CoordinatorShardDO failLease deletes ephemeral lease and retry derives identical upload_id', async () => {
   const { idempotencyMap, ctx, env } = createMockCoordinatorStorage()
   const shard = new CoordinatorShardDO(ctx, env)
 
@@ -865,6 +882,8 @@ test('CoordinatorShardDO failLease transitions status to FAILED and retry reuses
 
   assert.equal(firstOutcome.status, 'LEASED')
   const originalUploadId = firstOutcome.ticket.uploadId
+  assert.equal(originalUploadId, deriveUploadId('1'.repeat(64)))
+  assert.ok(idempotencyMap.has('retry-test-key'))
 
   // Fail the lease
   await shard.failLease(
@@ -872,12 +891,10 @@ test('CoordinatorShardDO failLease transitions status to FAILED and retry reuses
     firstOutcome.ticket.attemptId,
   )
 
-  const failedRow = idempotencyMap.get('retry-test-key')
-  assert.ok(failedRow)
-  assert.equal(failedRow.status, 'FAILED')
-  assert.equal(failedRow.ticket_json, null)
+  // Ephemeral lease: record deleted on failure to free up storage
+  assert.equal(idempotencyMap.has('retry-test-key'), false)
 
-  // Retry with the same idempotency key: must reuse originalUploadId instead of generating a new one
+  // Retry with the same idempotency key: must deterministically derive identical upload_id
   const retryOutcome = await shard.acquireLease({
     idempotencyKey: 'retry-test-key',
     semanticHash: '1'.repeat(64),
@@ -892,9 +909,51 @@ test('CoordinatorShardDO failLease transitions status to FAILED and retry reuses
   assert.equal(retryOutcome.status, 'LEASED')
   assert.equal(retryOutcome.ticket.uploadId, originalUploadId)
   assert.equal(retryOutcome.metadata.uploadId, originalUploadId)
+  assert.ok(idempotencyMap.has('retry-test-key'))
 })
 
-test('CoordinatorShardDO reconcileExpiredLeases transitions expired rows to FAILED and reuses upload_id', async () => {
+test('CoordinatorShardDO completeLease deletes ephemeral lease row and resets pool node load', async () => {
+  const { idempotencyMap, poolMap, ctx, env } = createMockCoordinatorStorage()
+  const shard = new CoordinatorShardDO(ctx, env)
+
+  const leaseOutcome = await shard.acquireLease({
+    idempotencyKey: 'complete-test-key',
+    semanticHash: '3'.repeat(64),
+    shardName: 'coordinator-shard-0',
+    metadata: {
+      filename: 'photo.png',
+      mimeType: 'image/png',
+      filesize: 4,
+    },
+  })
+
+  assert.equal(leaseOutcome.status, 'LEASED')
+  assert.ok(idempotencyMap.has('complete-test-key'))
+  const sidecarNode = poolMap.get(leaseOutcome.ticket.sidecarName)
+  assert.ok(sidecarNode)
+  assert.equal(sidecarNode.active_load, 1)
+
+  const sampleResult = createSampleProcessResult(leaseOutcome.ticket.uploadId)
+  const response = new MediaRecordMapper(publicBase).toUploadResponse(
+    sampleResult,
+    100,
+  )
+
+  await shard.completeLease(
+    leaseOutcome.ticket.ticketId,
+    leaseOutcome.ticket.attemptId,
+    response,
+    true,
+  )
+
+  // Ephemeral lease row deleted to free up storage
+  assert.equal(idempotencyMap.has('complete-test-key'), false)
+  // Pool node load reset to 0
+  assert.equal(sidecarNode.active_load, 0)
+  assert.equal(sidecarNode.is_warm, 1)
+})
+
+test('CoordinatorShardDO expireLeases deletes expired rows and retry reuses upload_id', async () => {
   const { idempotencyMap, ctx, env } = createMockCoordinatorStorage()
   const shard = new CoordinatorShardDO(ctx, env)
 
@@ -911,18 +970,19 @@ test('CoordinatorShardDO reconcileExpiredLeases transitions expired rows to FAIL
 
   assert.equal(firstOutcome.status, 'LEASED')
   const originalUploadId = firstOutcome.ticket.uploadId
+  assert.equal(originalUploadId, deriveUploadId('2'.repeat(64)))
 
   // Manually expire the record
   const leasedRow = idempotencyMap.get('expiry-test-key')!
   leasedRow.expires_at = Date.now() - 5000
 
-  // Trigger alarm / expiry reconciliation
+  // Trigger alarm / expiry sweeper
   await shard.alarm()
 
-  assert.equal(leasedRow.status, 'FAILED')
-  assert.equal(leasedRow.ticket_json, null)
+  // Ephemeral lease: expired row deleted
+  assert.equal(idempotencyMap.has('expiry-test-key'), false)
 
-  // Retry upload reuses the original uploadId
+  // Retry upload reuses the deterministic uploadId
   const retryOutcome = await shard.acquireLease({
     idempotencyKey: 'expiry-test-key',
     semanticHash: '2'.repeat(64),
@@ -936,6 +996,252 @@ test('CoordinatorShardDO reconcileExpiredLeases transitions expired rows to FAIL
 
   assert.equal(retryOutcome.status, 'LEASED')
   assert.equal(retryOutcome.ticket.uploadId, originalUploadId)
+})
+
+test('CoordinatorShardDO drops legacy idempotency_records schema containing status column during initSchema', () => {
+  const { executedSql, ctx, env } = createMockCoordinatorStorage({
+    legacyColumns: [
+      'idempotency_key',
+      'semantic_hash',
+      'upload_id',
+      'draft_id',
+      'metadata_json',
+      'status',
+      'ticket_json',
+      'response_json',
+      'expires_at',
+      'updated_at',
+    ],
+  })
+
+  new CoordinatorShardDO(ctx, env)
+
+  assert.ok(executedSql.includes("PRAGMA table_info('idempotency_records')"))
+  const dropIndex = executedSql.indexOf('DROP TABLE idempotency_records')
+  const createIndex = executedSql.findIndex((q) =>
+    q.includes('CREATE TABLE IF NOT EXISTS idempotency_records'),
+  )
+  assert.ok(dropIndex !== -1, 'expected legacy table to be dropped')
+  assert.ok(
+    createIndex > dropIndex,
+    'expected minimized table to be created after dropping legacy table',
+  )
+})
+
+test('CoordinatorShardDO stale completeLease and failLease cannot delete a newer active lease sharing the same uploadId', async () => {
+  const { idempotencyMap, poolMap, ctx, env } = createMockCoordinatorStorage()
+  const shard = new CoordinatorShardDO(ctx, env)
+  const semanticHash = '4'.repeat(64)
+
+  const attemptA = await shard.acquireLease({
+    idempotencyKey: 'stale-callback-key',
+    semanticHash,
+    shardName: 'coordinator-shard-0',
+    metadata: {
+      filename: 'photo.png',
+      mimeType: 'image/png',
+      filesize: 4,
+    },
+  })
+  assert.equal(attemptA.status, 'LEASED')
+
+  // Simulate Attempt A timing out and being swept by alarm
+  idempotencyMap.get('stale-callback-key')!.expires_at = Date.now() - 5000
+  await shard.alarm()
+  assert.equal(idempotencyMap.has('stale-callback-key'), false)
+
+  // Client retries and gets Attempt B with the exact same uploadId
+  const attemptB = await shard.acquireLease({
+    idempotencyKey: 'stale-callback-key',
+    semanticHash,
+    shardName: 'coordinator-shard-0',
+    metadata: {
+      filename: 'photo.png',
+      mimeType: 'image/png',
+      filesize: 4,
+    },
+  })
+  assert.equal(attemptB.status, 'LEASED')
+  assert.equal(attemptB.ticket.uploadId, attemptA.ticket.uploadId)
+  assert.notEqual(attemptB.ticket.ticketId, attemptA.ticket.ticketId)
+  assert.notEqual(attemptB.ticket.attemptId, attemptA.ticket.attemptId)
+
+  const sidecarB = poolMap.get(attemptB.ticket.sidecarName)!
+  assert.equal(sidecarB.active_load, 1)
+
+  const sampleResult = createSampleProcessResult(attemptA.ticket.uploadId)
+  const response = new MediaRecordMapper(publicBase).toUploadResponse(
+    sampleResult,
+    101,
+  )
+
+  // Stale completeLease from Attempt A must NOT delete Attempt B's lease or reset its load
+  await shard.completeLease(
+    attemptA.ticket.ticketId,
+    attemptA.ticket.attemptId,
+    response,
+    true,
+  )
+  assert.ok(idempotencyMap.has('stale-callback-key'))
+  const storedTicketAfterComplete = JSON.parse(
+    idempotencyMap.get('stale-callback-key')!.ticket_json,
+  ) as LeaseTicket
+  assert.equal(storedTicketAfterComplete.ticketId, attemptB.ticket.ticketId)
+  assert.equal(sidecarB.active_load, 1)
+
+  // Stale failLease with recoveredResponse from Attempt A also delegates to completeLease and must NOT touch Attempt B
+  await shard.failLease(
+    attemptA.ticket.ticketId,
+    attemptA.ticket.attemptId,
+    response,
+    false,
+  )
+  assert.ok(idempotencyMap.has('stale-callback-key'))
+  assert.equal(sidecarB.active_load, 1)
+})
+
+test('LEASE_TTL_MS covers sidecar phase plus SAGA_WORST_CASE_MS (15s step timeout)', () => {
+  assert.equal(STEP_TIMEOUT_MS, 15_000)
+  assert.equal(stepWorstCaseMs(SAGA_STEP_POLICY.verifyR2Objects), 48_000)
+  assert.equal(stepWorstCaseMs(SAGA_STEP_POLICY.persistD1Metadata), 67_000)
+  assert.equal(stepWorstCaseMs(SAGA_STEP_POLICY.finalizeLease), 67_000)
+  assert.equal(stepWorstCaseMs(SAGA_STEP_POLICY.compensate), 67_000)
+  assert.equal(SAGA_WORST_CASE_MS, 249_000)
+  assert.equal(LEASE_TTL_MS, 429_000)
+  assert.ok(
+    LEASE_TTL_MS >=
+      IMAGE_PROCESSING_LIMITS.startupMs +
+        IMAGE_PROCESSING_LIMITS.processingMs +
+        SAGA_WORST_CASE_MS,
+  )
+})
+
+test('executeSagaSteps passes SAGA_STEP_POLICY (15s timeout) to every step.do call', async () => {
+  const metadata = createSampleProcessMetadata()
+  const result = createSampleProcessResult()
+  const ticket = createSampleTicket()
+
+  const recordedHappyConfigs: Array<{ name: string; config: unknown }> = []
+  const makeStepRunner = (
+    sink: Array<{ name: string; config: unknown }>,
+  ): WorkflowStepRunner => ({
+    do: async (
+      name: string,
+      configOrCallback: unknown,
+      maybeCallback?: unknown,
+    ) => {
+      if (typeof configOrCallback === 'function') {
+        sink.push({ name, config: undefined })
+        return await (configOrCallback as () => Promise<any>)()
+      }
+      sink.push({ name, config: configOrCallback })
+      return await (maybeCallback as () => Promise<any>)()
+    },
+  })
+
+  const d1Row = {
+    ...new MediaRecordMapper(publicBase).toInsertValues(result),
+    id: 42,
+    alt: null,
+    caption: null,
+    folderId: null,
+    createdAt: new Date(0),
+    updatedAt: new Date(0),
+  }
+  const objectSizes = new Map<string, number>([
+    [result.original.r2Key, result.original.filesize],
+    ...Object.values(result.variants).map(
+      (v) => [v.r2Key, v.filesize] as const,
+    ),
+  ])
+
+  await executeSagaSteps(
+    {
+      MEDIA_PUBLIC_BASE_URL: publicBase,
+      MEDIA_BUCKET: {
+        head: async (key: string) => {
+          const size = objectSizes.get(key)
+          return size !== undefined ? ({ size } as R2Object) : null
+        },
+        delete: async () => undefined,
+      } as unknown as R2Bucket,
+      DB: {
+        prepare: () => ({
+          bind: () => ({
+            raw: async () => [
+              Object.keys(getTableColumns(media)).map((key) => {
+                const value = d1Row[key as keyof typeof d1Row]
+                return value instanceof Date ? value.getTime() : value
+              }),
+            ],
+          }),
+        }),
+      } as unknown as D1Database,
+      CONTAINER_SIDECAR: {
+        getByName: () => ({
+          releaseSlot: async () => ({ isWarm: true }),
+        }),
+      } as unknown as Env['CONTAINER_SIDECAR'],
+      COORDINATOR_SHARD: {
+        getByName: () => ({
+          completeLease: async () => undefined,
+          failLease: async () => undefined,
+        }),
+      } as unknown as Env['COORDINATOR_SHARD'],
+    },
+    { ticket, metadata, result },
+    makeStepRunner(recordedHappyConfigs),
+  )
+
+  assert.deepEqual(recordedHappyConfigs, [
+    { name: 'verify-r2-objects', config: SAGA_STEP_POLICY.verifyR2Objects },
+    { name: 'persist-d1-metadata', config: SAGA_STEP_POLICY.persistD1Metadata },
+    {
+      name: 'finalize-lease-and-idempotency',
+      config: SAGA_STEP_POLICY.finalizeLease,
+    },
+  ])
+
+  const recordedFailureConfigs: Array<{ name: string; config: unknown }> = []
+  await assert.rejects(
+    executeSagaSteps(
+      {
+        MEDIA_PUBLIC_BASE_URL: publicBase,
+        MEDIA_BUCKET: {
+          head: async () => null,
+          delete: async () => undefined,
+        } as unknown as R2Bucket,
+        DB: {
+          prepare: () => ({
+            bind: () => ({
+              raw: async () => [],
+            }),
+          }),
+        } as unknown as D1Database,
+        CONTAINER_SIDECAR: {
+          getByName: () => ({
+            releaseSlot: async () => ({ isWarm: true }),
+          }),
+        } as unknown as Env['CONTAINER_SIDECAR'],
+        COORDINATOR_SHARD: {
+          getByName: () => ({
+            completeLease: async () => undefined,
+            failLease: async () => undefined,
+          }),
+        } as unknown as Env['COORDINATOR_SHARD'],
+      },
+      { ticket, metadata, result },
+      makeStepRunner(recordedFailureConfigs),
+    ),
+  )
+
+  assert.deepEqual(recordedFailureConfigs, [
+    { name: 'verify-r2-objects', config: SAGA_STEP_POLICY.verifyR2Objects },
+    {
+      name: 'compensate-r2-and-release-lease',
+      config: SAGA_STEP_POLICY.compensate,
+    },
+  ])
 })
 
 async function runMiddleware(

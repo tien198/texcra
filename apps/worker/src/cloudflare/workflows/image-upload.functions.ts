@@ -9,6 +9,7 @@ import {
   D1MediaRepository,
   MediaUrlResolver,
 } from '#/modules/media/infrastructure'
+import { SAGA_STEP_POLICY } from './image-upload.policy'
 import type {
   ImageUploadWorkflowParams,
   SagaEnvironment,
@@ -28,13 +29,7 @@ export async function verifyR2Objects(
 ): Promise<void> {
   await step.do(
     'verify-r2-objects',
-    {
-      retries: {
-        limit: 2,
-        delay: '1 second',
-        backoff: 'exponential',
-      },
-    },
+    SAGA_STEP_POLICY.verifyR2Objects,
     async () => {
       const items = [result.original, ...Object.values(result.variants)]
       for (const item of items) {
@@ -64,13 +59,7 @@ export async function persistD1Metadata(
 ): Promise<UploadImageResponse> {
   return await step.do(
     'persist-d1-metadata',
-    {
-      retries: {
-        limit: 3,
-        delay: '1 second',
-        backoff: 'exponential',
-      },
-    },
+    SAGA_STEP_POLICY.persistD1Metadata,
     async () => {
       const publicBase = MediaUrlResolver.validateOrigin(
         env.MEDIA_PUBLIC_BASE_URL,
@@ -95,13 +84,7 @@ export async function finalizeLeaseAndIdempotency(
 ): Promise<void> {
   await step.do(
     'finalize-lease-and-idempotency',
-    {
-      retries: {
-        limit: 3,
-        delay: '1 second',
-        backoff: 'exponential',
-      },
-    },
+    SAGA_STEP_POLICY.finalizeLease,
     async () => {
       // 1. Giải phóng slot xử lý của container sidecar
       const sidecar = env.CONTAINER_SIDECAR.getByName(ticket.sidecarName)
@@ -137,13 +120,7 @@ export async function compensateR2AndReleaseLease(
 ): Promise<void> {
   await step.do(
     'compensate-r2-and-release-lease',
-    {
-      retries: {
-        limit: 3,
-        delay: '1 second',
-        backoff: 'exponential',
-      },
-    },
+    SAGA_STEP_POLICY.compensate,
     async () => {
       const originalFilename = metadata.objectKeys.original.split('/').at(-1)!
       const publicBase = MediaUrlResolver.validateOrigin(
