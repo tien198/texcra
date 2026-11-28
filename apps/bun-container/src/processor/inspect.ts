@@ -48,7 +48,7 @@ function assertSingleFrame(metadata: Metadata): void {
 
 export function assertWithinPixelLimit(
   metadata: Metadata,
-  maxPixels = APP_CONFIG.processor.maxInputPixels,
+  maxPixels: number = APP_CONFIG.processor.maxInputPixels,
 ): { width: number; height: number } {
   const { width, height } = metadata
   if (!width || !height || width * height > maxPixels) {

@@ -15,14 +15,16 @@ export const formatMegapixels = (pixels: number) =>
 export const formatSeconds = (ms: number) => `${formatNumber(ms / 1000)} seconds`
 
 export const inputTooLargeError = (
-  limit = APP_CONFIG.processor.maxInputBytes,
+  limit: number = APP_CONFIG.processor.maxInputBytes,
 ) =>
   new ImageProcessingError(
     'UPLOAD_TOO_LARGE',
     `Image exceeds the ${formatMiB(limit)} input limit`,
   )
 
-export const pixelLimitError = (limit = APP_CONFIG.processor.maxInputPixels) =>
+export const pixelLimitError = (
+  limit: number = APP_CONFIG.processor.maxInputPixels,
+) =>
   new ImageProcessingError(
     'UPLOAD_TOO_LARGE',
     `Image exceeds the ${formatMegapixels(limit)} limit`,

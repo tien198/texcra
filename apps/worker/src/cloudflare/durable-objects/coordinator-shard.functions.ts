@@ -8,7 +8,8 @@ import type {
   UploadImageResponse,
   UploadMetadata,
 } from 'shared/image-processing'
-import type { IMediaRepository } from '#/modules/media/domain/ports/media-repository.port'
+import { unwrapOrThrow } from '#/modules/media'
+import type { MediaPersistence } from '#/modules/media'
 import type { CoordinatorShardStorage } from './coordinator-shard.storage'
 import { LEASE_TTL_MS } from './coordinator-shard.constants'
 import type {
@@ -76,19 +77,22 @@ export function expireLeases(
 }
 
 export async function findCommittedInD1(
-  mediaRepo: IMediaRepository,
+  mediaPersistence: MediaPersistence,
   metadata: ProcessImageMetadata,
   uploadId: string,
 ): Promise<UploadImageResponse | null> {
-  try {
-    const filename = metadata.objectKeys.original.split('/').at(-1)!
-    return await mediaRepo.findByOriginalFilename(filename, uploadId)
-  } catch {
+  const filename = metadata.objectKeys.original.split('/').at(-1)!
+  const found = await mediaPersistence.findByOriginalFilename(
+    filename,
+    uploadId,
+  )
+  if (!found.ok) {
     throw new ImageProcessingError(
       'PERSISTENCE_FAILED',
       'The upload commit could not be verified.',
     )
   }
+  return found.value
 }
 
 export async function acquireCoordinatorLease(
@@ -136,7 +140,7 @@ export async function acquireCoordinatorLease(
   }
 
   const committed = await findCommittedInD1(
-    deps.getMediaRepo(),
+    deps.getMediaPersistence(),
     processMetadata,
     uploadId,
   )
@@ -145,7 +149,7 @@ export async function acquireCoordinatorLease(
   }
 
   const poolNodes = deps.storage.listPoolNodes()
-  const ranked = deps.binPacker.rankNodes(poolNodes, 1)
+  const ranked = unwrapOrThrow(deps.rankNodes(poolNodes, 1))
   const rankedIds = new Set(ranked.map((node) => node.nodeId))
   const fallbackNodes = poolNodes.filter((node) => !rankedIds.has(node.nodeId))
   const candidates = [...ranked, ...fallbackNodes]

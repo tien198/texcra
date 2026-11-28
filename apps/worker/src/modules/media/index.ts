@@ -1,4 +1,4 @@
 export * from './domain'
-export * from './infrastructure'
+export * from './persistence'
 export * from './http'
-export * from './application'
+export * from './workflows'

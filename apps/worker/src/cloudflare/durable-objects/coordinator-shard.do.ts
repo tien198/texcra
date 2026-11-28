@@ -1,11 +1,12 @@
 import { DurableObject } from 'cloudflare:workers'
 import type { UploadImageResponse } from 'shared/image-processing'
-import { FillFirstBinPackerAdapter } from '#/modules/media/domain/services/fill-first-bin-packer'
-import type { IMediaRepository } from '#/modules/media/domain/ports/media-repository.port'
 import {
-  D1MediaRepository,
-  MediaUrlResolver,
-} from '#/modules/media/infrastructure'
+  createD1MediaPersistence,
+  parseMediaPublicOrigin,
+  rankSidecarNodesFillFirst,
+  unwrapOrThrow,
+} from '#/modules/media'
+import type { MediaPersistence } from '#/modules/media'
 import {
   acquireCoordinatorLease,
   completeCoordinatorLease,
@@ -42,7 +43,7 @@ export { CoordinatorShardStorage } from './coordinator-shard.storage'
 export class CoordinatorShardDO extends DurableObject<Env> {
   private readonly storage: CoordinatorShardStorage
   private readonly deps: CoordinatorLeaseDeps
-  private mediaRepo?: IMediaRepository
+  private mediaPersistence?: MediaPersistence
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
@@ -50,8 +51,8 @@ export class CoordinatorShardDO extends DurableObject<Env> {
     this.storage.initSchema(SHARED_SIDECAR_POOL_NAMES)
     this.deps = {
       storage: this.storage,
-      binPacker: new FillFirstBinPackerAdapter(),
-      getMediaRepo: () => this.getMediaRepo(),
+      rankNodes: rankSidecarNodesFillFirst,
+      getMediaPersistence: () => this.getMediaPersistence(),
       sidecarNamespace: this.env.CONTAINER_SIDECAR,
       scheduleNextExpiryAlarm: () => this.scheduleNextExpiryAlarm(),
     }
@@ -107,11 +108,11 @@ export class CoordinatorShardDO extends DurableObject<Env> {
     }
   }
 
-  private getMediaRepo(): IMediaRepository {
-    this.mediaRepo ??= D1MediaRepository.getInstance(
+  private getMediaPersistence(): MediaPersistence {
+    this.mediaPersistence ??= createD1MediaPersistence(
       this.env.DB,
-      MediaUrlResolver.validateOrigin(this.env.MEDIA_PUBLIC_BASE_URL),
+      unwrapOrThrow(parseMediaPublicOrigin(this.env.MEDIA_PUBLIC_BASE_URL)),
     )
-    return this.mediaRepo
+    return this.mediaPersistence
   }
 }

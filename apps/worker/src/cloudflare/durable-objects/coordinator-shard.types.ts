@@ -3,8 +3,7 @@ import type {
   UploadImageResponse,
   UploadMetadata,
 } from 'shared/image-processing'
-import type { IBinPacker } from '#/modules/media/domain/ports/bin-packer.port'
-import type { IMediaRepository } from '#/modules/media/domain/ports/media-repository.port'
+import type { MediaPersistence, RankSidecarNodesFn } from '#/modules/media'
 import type { CoordinatorShardStorage } from './coordinator-shard.storage'
 
 export interface LeaseTicket {
@@ -56,8 +55,8 @@ export interface SidecarPoolRow extends Record<string, SqlStorageValue> {
 
 export interface CoordinatorLeaseDeps {
   readonly storage: CoordinatorShardStorage
-  readonly binPacker: IBinPacker
-  readonly getMediaRepo: () => IMediaRepository
+  readonly rankNodes: RankSidecarNodesFn
+  readonly getMediaPersistence: () => MediaPersistence
   readonly sidecarNamespace: Env['CONTAINER_SIDECAR']
   readonly scheduleNextExpiryAlarm: () => Promise<void>
 }

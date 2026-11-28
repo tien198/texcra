@@ -13,13 +13,20 @@ import type {
   VariantId,
 } from 'shared/image-processing'
 import {
-  D1MediaRepository,
-  MediaRecordMapper,
-  MediaUrlResolver,
-} from '../src/modules/media/infrastructure'
+  assertOwnedMediaUrl,
+  createD1MediaPersistence,
+  decodeMediaRowToUploadResponse,
+  encodeMediaInsertValues,
+  parseMediaPublicBase,
+  parseMediaPublicOrigin,
+  projectUploadImageResponse,
+  resolveMediaObjectUrl,
+  unwrapOrThrow,
+} from '../src/modules/media'
 
 const uploadId = 'a8a73f4f-8d65-4b3a-a456-426614174000'
 const publicBase = 'https://media.example.com'
+const publicOrigin = unwrapOrThrow(parseMediaPublicBase(publicBase))
 
 function fixture(): ProcessImageResult {
   const keys = createObjectKeyPlan(uploadId, 'image/jpeg')
@@ -61,9 +68,8 @@ function fixture(): ProcessImageResult {
 }
 
 function row(): typeof media.$inferSelect {
-  const mapper = new MediaRecordMapper(publicBase)
   return {
-    ...mapper.toInsertValues(fixture()),
+    ...unwrapOrThrow(encodeMediaInsertValues(publicOrigin, fixture())),
     id: 42,
     alt: null,
     caption: null,
@@ -75,8 +81,8 @@ function row(): typeof media.$inferSelect {
 
 test('maps all seven variants into all 42 flattened columns using numeric strings', () => {
   const input = fixture()
-  const mapper = new MediaRecordMapper(`${publicBase}/`)
-  const values = mapper.toInsertValues(input)
+  const trailingBase = unwrapOrThrow(parseMediaPublicBase(`${publicBase}/`))
+  const values = unwrapOrThrow(encodeMediaInsertValues(trailingBase, input))
   const columns = getTableColumns(media)
   assert.equal(columns.filesize.dataType, 'string numeric')
   assert.equal(columns.filesize.columnType, 'SQLiteNumeric')
@@ -107,57 +113,93 @@ test('maps all seven variants into all 42 flattened columns using numeric string
 })
 
 test('recovery round trips all measured metadata as numbers and excludes internal keys', () => {
-  const mapper = new MediaRecordMapper(publicBase)
-  const response = mapper.toUploadResponse(fixture(), 42)
-  assert.deepEqual(mapper.fromRowToUploadResponse(row(), uploadId), response)
+  const response = unwrapOrThrow(
+    projectUploadImageResponse(publicOrigin, fixture(), 42),
+  )
+  const recovered = unwrapOrThrow(
+    decodeMediaRowToUploadResponse(publicOrigin, row(), uploadId),
+  )
+  assert.deepEqual(recovered, response)
   assert.equal(response.thumbnailURL, response.variants.thumbnail.url)
   assert.equal(response.variants.og.mimeType, 'image/webp')
   assert.equal(JSON.stringify(response).includes('r2Key'), false)
 })
 
 test('rejects incomplete, mismatched and unsafe metadata before persistence', () => {
-  const mapper = new MediaRecordMapper(publicBase)
   const result = fixture()
   result.variants.square.width = 501
-  assert.throws(() => mapper.toInsertValues(result))
+  const badSquare = encodeMediaInsertValues(publicOrigin, result)
+  assert.equal(badSquare.ok, false)
+
   result.variants.square.width = 500
   result.original.r2Key = '../outside.jpg'
-  assert.throws(() => mapper.toInsertValues(result))
-  assert.throws(() => new MediaRecordMapper('https://user:pass@example.com'))
-  assert.throws(() =>
-    mapper.fromRowToUploadResponse(
-      { ...row(), sizesOgFilesize: null },
-      uploadId,
-    ),
+  const badKey = encodeMediaInsertValues(publicOrigin, result)
+  assert.equal(badKey.ok, false)
+
+  const badBase = parseMediaPublicBase('https://user:pass@example.com')
+  assert.equal(badBase.ok, false)
+  assert.equal(badBase.error.code, 'INVALID_INPUT')
+
+  const unconfiguredOrigin = parseMediaPublicOrigin('not-a-url')
+  assert.equal(unconfiguredOrigin.ok, false)
+  assert.equal(unconfiguredOrigin.error.code, 'INTERNAL_ERROR')
+  assert.match(unconfiguredOrigin.error.message, /has not been configured/)
+
+  const nonRootOrigin = parseMediaPublicOrigin(
+    'https://media.example.com/subpath',
   )
-  assert.throws(() =>
-    new MediaRecordMapper('https://other.example.com').fromRowToUploadResponse(
-      row(),
-      uploadId,
-    ),
+  assert.equal(nonRootOrigin.ok, false)
+  assert.equal(nonRootOrigin.error.code, 'INTERNAL_ERROR')
+  assert.match(nonRootOrigin.error.message, /origin is invalid/)
+
+  const incompleteRow = decodeMediaRowToUploadResponse(
+    publicOrigin,
+    { ...row(), sizesOgFilesize: null },
+    uploadId,
   )
-  assert.throws(() =>
-    mapper.fromRowToUploadResponse(
-      row(),
-      'b8a73f4f-8d65-4b3a-a456-426614174000',
-    ),
+  assert.equal(incompleteRow.ok, false)
+
+  const otherOrigin = unwrapOrThrow(
+    parseMediaPublicBase('https://other.example.com'),
   )
+  const unownedRow = decodeMediaRowToUploadResponse(
+    otherOrigin,
+    row(),
+    uploadId,
+  )
+  assert.equal(unownedRow.ok, false)
+
+  const mismatchedUploadId = decodeMediaRowToUploadResponse(
+    publicOrigin,
+    row(),
+    'b8a73f4f-8d65-4b3a-a456-426614174000',
+  )
+  assert.equal(mismatchedUploadId.ok, false)
 })
 
-test('MediaUrlResolver validates and resolves clean URLs', () => {
-  const resolver = new MediaUrlResolver(publicBase)
-  assert.equal(
-    resolver.resolveObjectUrl('media/photo.jpg'),
-    `${publicBase}/media/photo.jpg`,
+test('resolveMediaObjectUrl and assertOwnedMediaUrl validate and resolve clean URLs', () => {
+  const resolved = resolveMediaObjectUrl(publicOrigin, 'media/photo.jpg')
+  assert.equal(resolved.ok, true)
+  assert.equal(resolved.value, `${publicBase}/media/photo.jpg`)
+
+  const invalidKey = resolveMediaObjectUrl(publicOrigin, 'media/../hack.jpg')
+  assert.equal(invalidKey.ok, false)
+  assert.match(invalidKey.error.message, /Invalid media object key/)
+
+  const unowned = assertOwnedMediaUrl(
+    publicOrigin,
+    'https://evil.com/media/photo.jpg',
   )
-  assert.throws(
-    () => resolver.resolveObjectUrl('media/../hack.jpg'),
-    /Invalid media object key/,
-  )
-  assert.throws(
-    () => resolver.assertOwnedUrl('https://evil.com/media/photo.jpg'),
-    /does not belong/,
-  )
+  assert.equal(unowned.ok, false)
+  assert.match(unowned.error.message, /does not belong/)
+
+  const missingUrl = assertOwnedMediaUrl(publicOrigin, null)
+  assert.equal(missingUrl.ok, false)
+  assert.match(missingUrl.error.message, /Incomplete media URL/)
+
+  const malformedUrl = assertOwnedMediaUrl(publicOrigin, 'not-a-url')
+  assert.equal(malformedUrl.ok, false)
+  assert.match(malformedUrl.error.message, /Invalid media URL/)
 })
 
 /** D1 protocol stub: exercises Drizzle SQL/binding and result mapping without a Worker runtime. */
@@ -194,11 +236,12 @@ function database(
 
 test('persists and returns the inserted ID using a unique-filename conflict guard', async () => {
   const db = database(42, null)
-  const repo = new D1MediaRepository(db.binding, publicBase)
-  const mapper = new MediaRecordMapper(publicBase)
+  const persistence = createD1MediaPersistence(db.binding, publicOrigin)
+  const persisted = await persistence.persist(fixture())
+  assert.equal(persisted.ok, true)
   assert.deepEqual(
-    await repo.persist(fixture()),
-    mapper.toUploadResponse(fixture(), 42),
+    persisted.value,
+    unwrapOrThrow(projectUploadImageResponse(publicOrigin, fixture(), 42)),
   )
   assert.match(
     db.calls[0].sql,
@@ -209,56 +252,66 @@ test('persists and returns the inserted ID using a unique-filename conflict guar
 
 test('duplicate insert recovers a committed row by unique original filename', async () => {
   const db = database(null, row())
-  const repo = new D1MediaRepository(db.binding, publicBase)
-  const response = await repo.persist(fixture())
+  const persistence = createD1MediaPersistence(db.binding, publicOrigin)
+  const response = unwrapOrThrow(await persistence.persist(fixture()))
   assert.equal(response.mediaId, 42)
   assert.match(db.calls[1].sql, /where "media"\."filename" = \?/)
   assert.deepEqual(db.calls[1].params, [fixture().original.filename])
-  assert.deepEqual(
-    await repo.findByOriginalFilename(fixture().original.filename, uploadId),
-    response,
+  const found = await persistence.findByOriginalFilename(
+    fixture().original.filename,
+    uploadId,
   )
+  assert.equal(found.ok, true)
+  assert.deepEqual(found.value, response)
 })
 
-test('missing filename returns null and unresolved conflicts fail', async () => {
+test('missing filename returns ok(null) and unresolved conflicts fail with PERSISTENCE_FAILED', async () => {
   const db = database(null, null)
-  const repo = new D1MediaRepository(db.binding, publicBase)
-  assert.equal(
-    await repo.findByOriginalFilename(fixture().original.filename, uploadId),
-    null,
+  const persistence = createD1MediaPersistence(db.binding, publicOrigin)
+  const missing = await persistence.findByOriginalFilename(
+    fixture().original.filename,
+    uploadId,
   )
-  await assert.rejects(repo.persist(fixture()), /could not be recovered/)
+  assert.equal(missing.ok, true)
+  assert.equal(missing.value, null)
+
+  const failed = await persistence.persist(fixture())
+  assert.equal(failed.ok, false)
+  assert.equal(failed.error.code, 'PERSISTENCE_FAILED')
+  assert.match(failed.error.message, /could not be recovered/)
 })
 
-test('getInstance reuses singletons per (binding, publicBase) and isolates distinct bindings', () => {
+test('createD1MediaPersistence isolates distinct (binding, base) closures with zero shared mutable state', async () => {
   const dbA = database(1, null)
   const dbB = database(2, null)
-  const otherBase = 'https://cdn.example.com'
-
-  assert.equal(
-    MediaUrlResolver.getInstance(publicBase),
-    MediaUrlResolver.getInstance(publicBase),
-  )
-  assert.notEqual(
-    MediaUrlResolver.getInstance(publicBase),
-    MediaUrlResolver.getInstance(otherBase),
+  const otherOrigin = unwrapOrThrow(
+    parseMediaPublicBase('https://cdn.example.com'),
   )
 
-  assert.equal(
-    MediaRecordMapper.getInstance(publicBase),
-    MediaRecordMapper.getInstance(publicBase),
+  const persistenceA1 = createD1MediaPersistence(dbA.binding, publicOrigin)
+  const persistenceA2 = createD1MediaPersistence(dbA.binding, publicOrigin)
+  const persistenceAOtherBase = createD1MediaPersistence(
+    dbA.binding,
+    otherOrigin,
   )
-  assert.notEqual(
-    MediaRecordMapper.getInstance(publicBase),
-    MediaRecordMapper.getInstance(otherBase),
+  const persistenceB = createD1MediaPersistence(dbB.binding, publicOrigin)
+
+  assert.notEqual(persistenceA1, persistenceA2)
+  assert.notEqual(persistenceA1, persistenceAOtherBase)
+  assert.notEqual(persistenceA1, persistenceB)
+
+  const resA = unwrapOrThrow(await persistenceA1.persist(fixture()))
+  const resOtherBase = unwrapOrThrow(
+    await persistenceAOtherBase.persist(fixture()),
   )
+  const resB = unwrapOrThrow(await persistenceB.persist(fixture()))
 
-  const repoA1 = D1MediaRepository.getInstance(dbA.binding, publicBase)
-  const repoA2 = D1MediaRepository.getInstance(dbA.binding, publicBase)
-  const repoAOtherBase = D1MediaRepository.getInstance(dbA.binding, otherBase)
-  const repoB = D1MediaRepository.getInstance(dbB.binding, publicBase)
-
-  assert.equal(repoA1, repoA2)
-  assert.notEqual(repoA1, repoAOtherBase)
-  assert.notEqual(repoA1, repoB)
+  assert.equal(resA.mediaId, 1)
+  assert.ok(resA.url.startsWith(`${publicBase}/`))
+  assert.equal(resOtherBase.mediaId, 1)
+  assert.ok(resOtherBase.url.startsWith('https://cdn.example.com/'))
+  assert.equal(resB.mediaId, 2)
+  assert.ok(resB.url.startsWith(`${publicBase}/`))
+  assert.equal(dbA.calls.length, 2)
+  assert.equal(dbB.calls.length, 1)
 })

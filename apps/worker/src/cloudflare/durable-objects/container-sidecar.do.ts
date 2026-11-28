@@ -13,12 +13,15 @@ import type {
   ProcessImageResult,
 } from 'shared/image-processing'
 import type { LeaseTicket } from './coordinator-shard.types'
-import type { IMediaRepository } from '#/modules/media/domain/ports/media-repository.port'
-import { BoundedJsonReader, ImageHttpResponder } from '#/modules/media/http'
 import {
-  D1MediaRepository,
-  MediaUrlResolver,
-} from '#/modules/media/infrastructure'
+  createD1MediaPersistence,
+  parseMediaPublicOrigin,
+  readBoundedJson,
+  toImageErrorResponse,
+  toImageJsonResponse,
+  unwrapOrThrow,
+} from '#/modules/media'
+import type { MediaPersistence } from '#/modules/media'
 
 export const LEASE_TICKET_HEADER = 'x-lease-ticket'
 
@@ -45,7 +48,7 @@ export class ContainerSidecarDO extends DurableObject<Env> {
   private running = false
   private readonly sql: SqlStorage
   private readonly restore: Promise<void>
-  private mediaRepo?: IMediaRepository
+  private mediaPersistence?: MediaPersistence
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
@@ -245,7 +248,7 @@ export class ContainerSidecarDO extends DurableObject<Env> {
           )
         }
         this.validateReceipts(current, result)
-        return ImageHttpResponder.getInstance().toJsonResponse(result)
+        return toImageJsonResponse(result)
       } catch (error) {
         await this.cleanupFailedJob(metadata)
         throw error
@@ -253,7 +256,7 @@ export class ContainerSidecarDO extends DurableObject<Env> {
         this.running = false
       }
     } catch (error) {
-      return ImageHttpResponder.getInstance().toErrorResponse(error, uploadId)
+      return toImageErrorResponse(error, uploadId)
     }
   }
 
@@ -377,7 +380,7 @@ export class ContainerSidecarDO extends DurableObject<Env> {
           body,
           signal: controller.signal,
         })
-        const result = await BoundedJsonReader.getInstance().read(response)
+        const result = unwrapOrThrow(await readBoundedJson(response))
         if (!response.ok) {
           const failure = parseUploadErrorResponse(result)
           throw new ImageProcessingError(
@@ -443,26 +446,26 @@ export class ContainerSidecarDO extends DurableObject<Env> {
     await this.ctx.storage.deleteAlarm().catch(() => undefined)
   }
 
-  private getMediaRepo(): IMediaRepository {
-    this.mediaRepo ??= D1MediaRepository.getInstance(
+  private getMediaPersistence(): MediaPersistence {
+    this.mediaPersistence ??= createD1MediaPersistence(
       this.env.DB,
-      MediaUrlResolver.validateOrigin(this.env.MEDIA_PUBLIC_BASE_URL),
+      unwrapOrThrow(parseMediaPublicOrigin(this.env.MEDIA_PUBLIC_BASE_URL)),
     )
-    return this.mediaRepo
+    return this.mediaPersistence
   }
 
   private async isCommittedInD1(
     metadata: ProcessImageMetadata,
   ): Promise<boolean> {
-    try {
-      const found = await this.getMediaRepo().findByOriginalFilename(
-        metadata.objectKeys.original.split('/').at(-1)!,
-        metadata.uploadId,
-      )
-      return found !== null
-    } catch {
+    const publicOrigin = parseMediaPublicOrigin(this.env.MEDIA_PUBLIC_BASE_URL)
+    if (!publicOrigin.ok) {
       return false
     }
+    const found = await this.getMediaPersistence().findByOriginalFilename(
+      metadata.objectKeys.original.split('/').at(-1)!,
+      metadata.uploadId,
+    )
+    return found.ok && found.value !== null
   }
 
   private getActiveJob(): SidecarActiveJob | undefined {

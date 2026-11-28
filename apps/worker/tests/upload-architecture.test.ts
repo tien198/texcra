@@ -30,13 +30,21 @@ import {
   Route,
   uploadAuthMiddleware,
 } from '../src/routes/api/upload'
-import type { UploadRouteBindings } from '../src/routes/api/upload'
 import {
-  BoundedByteStream,
-  BoundedJsonReader,
-  ImageHttpResponder,
-} from '../src/modules/media/http'
-import { MediaRecordMapper } from '../src/modules/media/infrastructure'
+  encodeMediaInsertValues,
+  hasUploadBindings,
+  parseIncomingUploadMetadata,
+  parseMediaPublicBase,
+  processorBusyError,
+  projectUploadImageResponse,
+  readBoundedJson,
+  toImageErrorResponse,
+  toImageJsonResponse,
+  unwrapOrThrow,
+  validateUploadRequestOrigin,
+  validateUploadTransportHeaders,
+  wrapBoundedByteStream,
+} from '../src/modules/media'
 import {
   SAGA_STEP_POLICY,
   SAGA_WORST_CASE_MS,
@@ -67,6 +75,7 @@ const { ContainerSidecarDO } =
 const uploadId = 'a8a73f4f-8d65-4b3a-a456-426614174000'
 const draftId = 'draft-article-42'
 const publicBase = 'https://images.example.com'
+const publicOrigin = unwrapOrThrow(parseMediaPublicBase(publicBase))
 
 function createSampleProcessMetadata(id = uploadId): ProcessImageMetadata {
   return {
@@ -126,16 +135,15 @@ function createSampleTicket(shardName = 'coordinator-shard-0'): LeaseTicket {
 
 test('handleImageUpload orchestrates RFC 8785 semantic sharding, lease ticket handoff, streaming to sidecar, and synchronous workflow completion', async () => {
   const expectedResult = createSampleProcessResult()
-  const expectedResponse = new MediaRecordMapper(publicBase).toUploadResponse(
-    expectedResult,
-    12,
+  const expectedResponse = unwrapOrThrow(
+    projectUploadImageResponse(publicOrigin, expectedResult, 12),
   )
   let capturedAcquireInput: AcquireLeaseInput | undefined
   let capturedSidecarHeaders: Headers | undefined
   let capturedSidecarBody = ''
   let workflowCreatedId = ''
 
-  const env: UploadRouteBindings = {
+  const env: Env = {
     MEDIA_PUBLIC_BASE_URL: publicBase,
     COORDINATOR_SHARD: {
       getByName: (name: string) => ({
@@ -189,7 +197,7 @@ test('handleImageUpload orchestrates RFC 8785 semantic sharding, lease ticket ha
         }
       },
     },
-  } as unknown as UploadRouteBindings
+  } as unknown as Env
 
   const request = new Request('https://texcra.example.com/api/upload', {
     method: 'POST',
@@ -209,9 +217,7 @@ test('handleImageUpload orchestrates RFC 8785 semantic sharding, lease ticket ha
     body: 'abcd',
   })
 
-  const response = await handleImageUpload(request, env, {
-    workflowPollIntervalMs: 1,
-  })
+  const response = await handleImageUpload(request, env)
   assert.equal(response.status, 200)
   const payload = await response.json()
   assert.deepEqual(payload, expectedResponse)
@@ -237,13 +243,12 @@ test('handleImageUpload orchestrates RFC 8785 semantic sharding, lease ticket ha
 
 test('handleImageUpload short-circuits immediately when CoordinatorShardDO returns COMPLETED idempotent response', async () => {
   const expectedResult = createSampleProcessResult()
-  const expectedResponse = new MediaRecordMapper(publicBase).toUploadResponse(
-    expectedResult,
-    9,
+  const expectedResponse = unwrapOrThrow(
+    projectUploadImageResponse(publicOrigin, expectedResult, 9),
   )
   let sidecarCalled = false
 
-  const env: UploadRouteBindings = {
+  const env: Env = {
     MEDIA_PUBLIC_BASE_URL: publicBase,
     COORDINATOR_SHARD: {
       getByName: () => ({
@@ -268,7 +273,7 @@ test('handleImageUpload short-circuits immediately when CoordinatorShardDO retur
         throw new Error('Workflow should not be created on idempotent replay')
       },
     },
-  } as unknown as UploadRouteBindings
+  } as unknown as Env
 
   const request = new Request('https://texcra.example.com/api/upload', {
     method: 'POST',
@@ -297,7 +302,7 @@ test('handleImageUpload short-circuits immediately when CoordinatorShardDO retur
 test('handleImageUpload releases lease via failLease when ContainerSidecarDO fails', async () => {
   let failedLeaseTicketId: string | undefined
 
-  const env: UploadRouteBindings = {
+  const env: Env = {
     MEDIA_PUBLIC_BASE_URL: publicBase,
     COORDINATOR_SHARD: {
       getByName: (name: string) => ({
@@ -337,7 +342,7 @@ test('handleImageUpload releases lease via failLease when ContainerSidecarDO fai
         throw new Error('Should not be reached')
       },
     },
-  } as unknown as UploadRouteBindings
+  } as unknown as Env
 
   const makeRequest = () =>
     new Request('https://texcra.example.com/api/upload', {
@@ -360,6 +365,60 @@ test('handleImageUpload releases lease via failLease when ContainerSidecarDO fai
   const busyResponse = await handleImageUpload(makeRequest(), env)
   assert.equal(busyResponse.status, 503)
   assert.equal(failedLeaseTicketId, '11111111-1111-4111-8111-111111111111')
+})
+
+test('hasUploadBindings checks required Cloudflare RPC bindings and handleImageUpload returns 503 when unconfigured', async () => {
+  const fullBindings = {
+    COORDINATOR_SHARD: {} as Env['COORDINATOR_SHARD'],
+    CONTAINER_SIDECAR: {} as Env['CONTAINER_SIDECAR'],
+    IMAGE_UPLOAD_WORKFLOW: {} as Env['IMAGE_UPLOAD_WORKFLOW'],
+  }
+
+  assert.equal(hasUploadBindings(undefined), false)
+  assert.equal(hasUploadBindings({}), false)
+  assert.equal(
+    hasUploadBindings({
+      CONTAINER_SIDECAR: fullBindings.CONTAINER_SIDECAR,
+      IMAGE_UPLOAD_WORKFLOW: fullBindings.IMAGE_UPLOAD_WORKFLOW,
+    }),
+    false,
+  )
+  assert.equal(
+    hasUploadBindings({
+      COORDINATOR_SHARD: fullBindings.COORDINATOR_SHARD,
+      IMAGE_UPLOAD_WORKFLOW: fullBindings.IMAGE_UPLOAD_WORKFLOW,
+    }),
+    false,
+  )
+  assert.equal(
+    hasUploadBindings({
+      COORDINATOR_SHARD: fullBindings.COORDINATOR_SHARD,
+      CONTAINER_SIDECAR: fullBindings.CONTAINER_SIDECAR,
+    }),
+    false,
+  )
+  assert.equal(hasUploadBindings(fullBindings), true)
+
+  const makeRequest = () =>
+    new Request('https://texcra.example.com/api/upload', {
+      method: 'POST',
+      headers: { Origin: 'https://texcra.example.com' },
+      body: 'abcd',
+    })
+
+  for (const candidateEnv of [
+    undefined,
+    {} as Env,
+    { COORDINATOR_SHARD: fullBindings.COORDINATOR_SHARD } as unknown as Env,
+  ]) {
+    const response = await handleImageUpload(makeRequest(), candidateEnv)
+    assert.equal(response.status, 503)
+    const payload = await response.json<{
+      error: { code: string; message: string; retryable: boolean }
+    }>()
+    assert.equal(payload.error.code, 'CONTAINER_START_FAILED')
+    assert.equal(payload.error.retryable, true)
+  }
 })
 
 test('executeSagaSteps compensates by deleting 8 R2 objects and failing lease when R2 verification fails and D1 has no committed row', async () => {
@@ -430,60 +489,167 @@ test('executeSagaSteps compensates by deleting 8 R2 objects and failing lease wh
   assert.equal(failedTicketId, ticket.ticketId)
 })
 
-test('boundedImageStream and readImageJson enforce exact byte boundaries', async () => {
-  assert.equal(BoundedByteStream.getInstance(), BoundedByteStream.getInstance())
-  assert.equal(
-    BoundedByteStream.getInstance(128),
-    BoundedByteStream.getInstance(128),
-  )
-  assert.notEqual(
-    BoundedByteStream.getInstance(128),
-    BoundedByteStream.getInstance(256),
-  )
-  assert.equal(BoundedJsonReader.getInstance(), BoundedJsonReader.getInstance())
-  assert.equal(
-    BoundedJsonReader.getInstance(32),
-    BoundedJsonReader.getInstance(32),
-  )
-  assert.notEqual(
-    BoundedJsonReader.getInstance(32),
-    BoundedJsonReader.getInstance(64),
-  )
-  assert.equal(
-    ImageHttpResponder.getInstance(),
-    ImageHttpResponder.getInstance(),
-  )
-
+test('wrapBoundedByteStream, readBoundedJson, and HTTP response builders enforce boundaries and map errors', async () => {
   const source = new Response('abcd').body!
-  const text = await new Response(
-    BoundedByteStream.getInstance().wrap(source, 4),
-  ).text()
+  const text = await new Response(wrapBoundedByteStream(source, 4)).text()
   assert.equal(text, 'abcd')
 
   await assert.rejects(
-    new Response(
-      BoundedByteStream.getInstance().wrap(new Response('abc').body!, 4),
-    ).text(),
+    new Response(wrapBoundedByteStream(new Response('abc').body!, 4)).text(),
+    ImageProcessingError,
   )
   await assert.rejects(
-    BoundedJsonReader.getInstance().read(
-      new Response(JSON.stringify({ data: 'x'.repeat(200) })),
-      32,
-    ),
+    new Response(wrapBoundedByteStream(new Response('abcde').body!, 4)).text(),
+    ImageProcessingError,
   )
 
-  const responder = ImageHttpResponder.getInstance()
-  const okResp = responder.toJsonResponse({ ok: true })
+  const parsedJson = await readBoundedJson(Response.json({ hello: 'world' }))
+  assert.equal(parsedJson.ok, true)
+  assert.deepEqual(parsedJson.value, { hello: 'world' })
+
+  const oversizedJson = await readBoundedJson(
+    new Response(JSON.stringify({ data: 'x'.repeat(200) })),
+    32,
+  )
+  assert.equal(oversizedJson.ok, false)
+  assert.equal(oversizedJson.error.code, 'INTERNAL_ERROR')
+  assert.match(oversizedJson.error.message, /too large/)
+
+  const emptyJson = await readBoundedJson(new Response(null))
+  assert.equal(emptyJson.ok, false)
+  assert.equal(emptyJson.error.code, 'INTERNAL_ERROR')
+  assert.match(emptyJson.error.message, /empty response/)
+
+  const okResp = toImageJsonResponse({ ok: true })
   assert.equal(okResp.status, 200)
   assert.equal(okResp.headers.get('Cache-Control'), 'no-store')
 
-  const errResp = responder.toErrorResponse(
+  const errFromClass = toImageErrorResponse(
     new ImageProcessingError('PROCESSOR_BUSY', 'Busy'),
     uploadId,
   )
-  assert.equal(errResp.status, 503)
-  assert.equal(errResp.headers.get('Retry-After'), '5')
-  assert.equal(errResp.headers.get('Cache-Control'), 'no-store')
+  assert.equal(errFromClass.status, 503)
+  assert.equal(errFromClass.headers.get('Retry-After'), '5')
+  assert.equal(errFromClass.headers.get('Cache-Control'), 'no-store')
+
+  const errFromDomain = toImageErrorResponse(
+    processorBusyError('Busy'),
+    uploadId,
+  )
+  assert.equal(errFromDomain.status, 503)
+  assert.equal(errFromDomain.headers.get('Retry-After'), '5')
+  assert.equal(errFromDomain.headers.get('Cache-Control'), 'no-store')
+  assert.deepEqual(await errFromDomain.json(), await errFromClass.json())
+})
+
+test('pure upload request policies validate origins, metadata headers, and transport headers', () => {
+  const sameOrigin = validateUploadRequestOrigin(
+    'https://texcra.example.com/api/upload',
+    'https://texcra.example.com',
+    'same-origin',
+  )
+  assert.equal(sameOrigin.ok, true)
+
+  const crossOrigin = validateUploadRequestOrigin(
+    'https://texcra.example.com/api/upload',
+    'https://evil.example.com',
+    null,
+  )
+  assert.equal(crossOrigin.ok, false)
+  assert.equal(crossOrigin.error.code, 'FORBIDDEN')
+
+  const crossSite = validateUploadRequestOrigin(
+    'https://texcra.example.com/api/upload',
+    null,
+    'cross-site',
+  )
+  assert.equal(crossSite.ok, false)
+  assert.equal(crossSite.error.code, 'FORBIDDEN')
+
+  const encodedHeader = encodeImageMetadata({
+    uploadId,
+    draft_id: draftId,
+    filename: 'photo.png',
+    mimeType: 'image/png',
+    filesize: 4,
+  })
+  const parsed = parseIncomingUploadMetadata(encodedHeader)
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.value.draft_id, draftId)
+  assert.equal(parsed.value.metadata.uploadId, uploadId)
+
+  const badDraftHeader = encodeImageMetadata({
+    uploadId,
+    draft_id: 'bad\ndraft',
+    filename: 'photo.png',
+    mimeType: 'image/png',
+    filesize: 4,
+  })
+  const badDraft = parseIncomingUploadMetadata(badDraftHeader)
+  assert.equal(badDraft.ok, false)
+  assert.equal(badDraft.error.code, 'INVALID_INPUT')
+
+  const validTransport = validateUploadTransportHeaders(
+    {
+      idempotencyKey: null,
+      contentType: 'image/png; charset=utf-8',
+      contentLength: '4',
+    },
+    parsed.value.metadata,
+  )
+  assert.deepEqual(validTransport, {
+    ok: true,
+    value: { idempotencyKey: uploadId },
+  })
+
+  const octetTransport = validateUploadTransportHeaders(
+    {
+      idempotencyKey: 'explicit-key',
+      contentType: 'application/octet-stream',
+      contentLength: '4',
+    },
+    parsed.value.metadata,
+  )
+  assert.deepEqual(octetTransport, {
+    ok: true,
+    value: { idempotencyKey: 'explicit-key' },
+  })
+
+  const badType = validateUploadTransportHeaders(
+    {
+      idempotencyKey: null,
+      contentType: 'image/jpeg',
+      contentLength: '4',
+    },
+    parsed.value.metadata,
+  )
+  assert.equal(badType.ok, false)
+  assert.equal(badType.error.code, 'UNSUPPORTED_FORMAT')
+
+  const tooLarge = validateUploadTransportHeaders(
+    {
+      idempotencyKey: null,
+      contentType: 'image/png',
+      contentLength: null,
+    },
+    {
+      ...parsed.value.metadata,
+      filesize: IMAGE_PROCESSING_LIMITS.maxInputBytes + 1,
+    },
+  )
+  assert.equal(tooLarge.ok, false)
+  assert.equal(tooLarge.error.code, 'UPLOAD_TOO_LARGE')
+
+  const badLength = validateUploadTransportHeaders(
+    {
+      idempotencyKey: null,
+      contentType: 'image/png',
+      contentLength: '999',
+    },
+    parsed.value.metadata,
+  )
+  assert.equal(badLength.ok, false)
+  assert.equal(badLength.error.code, 'INVALID_INPUT')
 })
 
 test('ContainerSidecarDO enforces slot reservation and R2 write-lease fencing', () => {
@@ -777,7 +943,7 @@ test('CoordinatorShardDO prevents conflicting idempotency keys and allocates fro
   })
 
   assert.equal(leaseOutcome.status, 'LEASED')
-  // container-sidecar-2 was marked warm in the pool, so FillFirstBinPackerAdapter selects it first!
+  // container-sidecar-2 was marked warm in the pool, so rankSidecarNodesFillFirst selects it first!
   assert.equal(leaseOutcome.ticket.sidecarName, 'container-sidecar-2')
 
   // Reusing the same idempotencyKey with a different semanticHash must throw INVALID_INPUT
@@ -830,11 +996,12 @@ test('CoordinatorShardDO returns COMPLETED on semantic deduplication hit when co
     .original.split('/')
     .at(-1)!
 
-  const mapper = new MediaRecordMapper(publicBase)
   const sampleResult = createSampleProcessResult(canonicalUploadId)
-  const cachedResponse = mapper.toUploadResponse(sampleResult, 99)
+  const cachedResponse = unwrapOrThrow(
+    projectUploadImageResponse(publicOrigin, sampleResult, 99),
+  )
   const d1Row = {
-    ...mapper.toInsertValues(sampleResult),
+    ...unwrapOrThrow(encodeMediaInsertValues(publicOrigin, sampleResult)),
     id: 99,
     alt: null,
     caption: null,
@@ -934,9 +1101,8 @@ test('CoordinatorShardDO completeLease deletes ephemeral lease row and resets po
   assert.equal(sidecarNode.active_load, 1)
 
   const sampleResult = createSampleProcessResult(leaseOutcome.ticket.uploadId)
-  const response = new MediaRecordMapper(publicBase).toUploadResponse(
-    sampleResult,
-    100,
+  const response = unwrapOrThrow(
+    projectUploadImageResponse(publicOrigin, sampleResult, 100),
   )
 
   await shard.completeLease(
@@ -1070,9 +1236,8 @@ test('CoordinatorShardDO stale completeLease and failLease cannot delete a newer
   assert.equal(sidecarB.active_load, 1)
 
   const sampleResult = createSampleProcessResult(attemptA.ticket.uploadId)
-  const response = new MediaRecordMapper(publicBase).toUploadResponse(
-    sampleResult,
-    101,
+  const response = unwrapOrThrow(
+    projectUploadImageResponse(publicOrigin, sampleResult, 101),
   )
 
   // Stale completeLease from Attempt A must NOT delete Attempt B's lease or reset its load
@@ -1140,7 +1305,7 @@ test('executeSagaSteps passes SAGA_STEP_POLICY (15s timeout) to every step.do ca
   })
 
   const d1Row = {
-    ...new MediaRecordMapper(publicBase).toInsertValues(result),
+    ...unwrapOrThrow(encodeMediaInsertValues(publicOrigin, result)),
     id: 42,
     alt: null,
     caption: null,

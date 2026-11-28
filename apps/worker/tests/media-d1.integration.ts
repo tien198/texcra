@@ -11,9 +11,11 @@ import {
   VARIANT_IDS,
 } from 'shared/image-processing'
 import {
-  D1MediaRepository,
-  MediaRecordMapper,
-} from '../src/modules/media/infrastructure'
+  createD1MediaPersistence,
+  parseMediaPublicBase,
+  projectUploadImageResponse,
+  unwrapOrThrow,
+} from '../src/modules/media'
 
 test('persists and recovers all image metadata through a real local D1 binding', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'texcra-image-d1-'))
@@ -92,27 +94,37 @@ test('persists and recovers all image metadata through a real local D1 binding',
       },
       metadata,
     )
-    const publicBase = 'https://media.example.test'
-    const mapper = new MediaRecordMapper(publicBase)
-    const repo = new D1MediaRepository(proxy.env.DB, publicBase, mapper)
-    const inserted = await repo.persist(result)
+    const publicBase = unwrapOrThrow(
+      parseMediaPublicBase('https://media.example.test'),
+    )
+    const persistence = createD1MediaPersistence(proxy.env.DB, publicBase)
+    const inserted = unwrapOrThrow(await persistence.persist(result))
     assert.deepEqual(
       inserted,
-      mapper.toUploadResponse(result, inserted.mediaId),
+      unwrapOrThrow(
+        projectUploadImageResponse(publicBase, result, inserted.mediaId),
+      ),
     )
     assert.deepEqual(
-      await repo.findByOriginalFilename(result.original.filename, uploadId),
+      unwrapOrThrow(
+        await persistence.findByOriginalFilename(
+          result.original.filename,
+          uploadId,
+        ),
+      ),
       inserted,
     )
-    assert.deepEqual(await repo.persist(result), inserted)
+    assert.deepEqual(unwrapOrThrow(await persistence.persist(result)), inserted)
     const count = await proxy.env.DB.prepare(
       'SELECT COUNT(*) AS count FROM media',
     ).first<number>('count')
     assert.equal(count, 1)
-    assert.equal(
-      await repo.findByOriginalFilename('missing.jpg', uploadId),
-      null,
+    const missing = await persistence.findByOriginalFilename(
+      'missing.jpg',
+      uploadId,
     )
+    assert.equal(missing.ok, true)
+    assert.equal(missing.value, null)
   } finally {
     await dispose?.()
     await rm(directory, { recursive: true, force: true })

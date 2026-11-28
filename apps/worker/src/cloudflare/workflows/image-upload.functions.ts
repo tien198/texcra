@@ -6,9 +6,10 @@ import type {
 } from 'shared/image-processing'
 import type { LeaseTicket } from '#/cloudflare/durable-objects/coordinator-shard.types'
 import {
-  D1MediaRepository,
-  MediaUrlResolver,
-} from '#/modules/media/infrastructure'
+  createD1MediaPersistence,
+  parseMediaPublicOrigin,
+  unwrapOrThrow,
+} from '#/modules/media'
 import { SAGA_STEP_POLICY } from './image-upload.policy'
 import type {
   ImageUploadWorkflowParams,
@@ -61,11 +62,11 @@ export async function persistD1Metadata(
     'persist-d1-metadata',
     SAGA_STEP_POLICY.persistD1Metadata,
     async () => {
-      const publicBase = MediaUrlResolver.validateOrigin(
-        env.MEDIA_PUBLIC_BASE_URL,
+      const publicOrigin = unwrapOrThrow(
+        parseMediaPublicOrigin(env.MEDIA_PUBLIC_BASE_URL),
       )
-      const mediaRepo = D1MediaRepository.getInstance(env.DB, publicBase)
-      return await mediaRepo.persist(result)
+      const mediaPersistence = createD1MediaPersistence(env.DB, publicOrigin)
+      return unwrapOrThrow(await mediaPersistence.persist(result))
     },
   )
 }
@@ -123,13 +124,14 @@ export async function compensateR2AndReleaseLease(
     SAGA_STEP_POLICY.compensate,
     async () => {
       const originalFilename = metadata.objectKeys.original.split('/').at(-1)!
-      const publicBase = MediaUrlResolver.validateOrigin(
-        env.MEDIA_PUBLIC_BASE_URL,
-      )
-      const mediaRepo = D1MediaRepository.getInstance(env.DB, publicBase)
-      const committed = await mediaRepo
-        .findByOriginalFilename(originalFilename, metadata.uploadId)
-        .catch(() => null)
+      const publicOrigin = parseMediaPublicOrigin(env.MEDIA_PUBLIC_BASE_URL)
+      const committedResult = publicOrigin.ok
+        ? await createD1MediaPersistence(
+            env.DB,
+            publicOrigin.value,
+          ).findByOriginalFilename(originalFilename, metadata.uploadId)
+        : null
+      const committed = committedResult?.ok ? committedResult.value : null
 
       // Nếu dữ liệu chưa được commit vào database, dọn sạch các file mồ côi trên R2
       if (!committed) {

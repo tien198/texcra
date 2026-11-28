@@ -1,4 +1,4 @@
-import type { SidecarNodeState } from '#/modules/media/domain/ports/bin-packer.port'
+import type { SidecarNodeState } from '#/modules/media'
 import { SHARED_SIDECAR_POOL_NAMES } from './coordinator-shard.constants'
 import type {
   IdempotencyRow,

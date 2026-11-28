@@ -3,7 +3,7 @@ import {
   ImageProcessingError,
   IMAGE_PROCESSING_LIMITS,
 } from 'shared/image-processing'
-import { ImageHttpResponder } from '#/modules/media/http'
+import { storageFailedError, toImageErrorResponse } from '#/modules/media'
 
 export interface MediaBridgeProps {
   ownerId: string
@@ -93,13 +93,10 @@ export class MediaBucketBridge extends WorkerEntrypoint<Env, MediaBridgeProps> {
           error: error instanceof Error ? error.message : 'unknown',
         }),
       )
-      return ImageHttpResponder.getInstance().toErrorResponse(
+      return toImageErrorResponse(
         error instanceof ImageProcessingError
           ? error
-          : new ImageProcessingError(
-              'STORAGE_FAILED',
-              'The image object could not be stored.',
-            ),
+          : storageFailedError('The image object could not be stored.'),
         props.uploadId,
       )
     }
